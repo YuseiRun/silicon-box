@@ -1,0 +1,143 @@
+name: Release
+
+# Forgejo Actions - same behaviour as .github/workflows/release.yml, using the
+# Forgejo API instead of the GitHub CLI. The automatic token needs permission to
+# create releases and upload assets (repository settings -> Actions -> token
+# permissions).
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+      - run: cargo test --all-targets --locked
+
+  create-release:
+    name: Create release
+    needs: verify
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      released: ${{ steps.create.outputs.released }}
+      release_id: ${{ steps.create.outputs.release_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read version from Cargo.toml
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          test -n "$version"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+      - name: Create release (skip if it already exists)
+        id: create
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+          API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
+        run: |
+          if curl -sf -H "Authorization: token $TOKEN" "$API/releases/tags/$TAG" >/dev/null; then
+            echo "Release $TAG already exists - skipping"
+            echo "released=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          body=$(curl -sf -X POST \
+            -H "Authorization: token $TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "{\"tag_name\":\"$TAG\",\"name\":\"$TAG\",\"target_commitish\":\"$GITHUB_SHA\",\"body\":\"Automated release $TAG\"}" \
+            "$API/releases")
+          id=$(echo "$body" | grep -o '"id":[0-9]*' | head -n1 | cut -d: -f2)
+          test -n "$id"
+          echo "release_id=$id" >> "$GITHUB_OUTPUT"
+          echo "released=true" >> "$GITHUB_OUTPUT"
+
+  build-standard:
+    name: Standard release (Linux)
+    needs: create-release
+    if: needs.create-release.outputs.released == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.create-release.outputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+      - name: Build
+        run: ./build-scripts/build-linux.sh
+      - name: Upload to release
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
+        run: |
+          for file in dist/silicon-box-linux-*; do
+            curl -sf -X POST -H "Authorization: token $TOKEN" \
+              -F "attachment=@$file" "$API/releases/$RELEASE_ID/assets?name=$(basename "$file")"
+          done
+      # macOS / Windows standard builds: uncomment when runners are registered
+      # (build-scripts/build-macos.sh, build-scripts/build-windows.ps1).
+
+  build-bundled:
+    name: Bundled release (Linux)
+    needs: create-release
+    if: needs.create-release.outputs.released == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.create-release.outputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+      - name: Install QEMU
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 qemu-utils
+      - name: Build bundled release
+        run: bash ./build-scripts/build-linux-full.sh
+      - name: Upload to release
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
+        run: |
+          for file in dist/silicon-box-linux-full.tar.gz; do
+            curl -sf -X POST -H "Authorization: token $TOKEN" \
+              -F "attachment=@$file" "$API/releases/$RELEASE_ID/assets?name=$(basename "$file")"
+          done
+      # macOS / Windows bundles are disabled for now - uncomment when the
+      # runners have QEMU available.

@@ -1,0 +1,190 @@
+# silicon-box <img src="silicon-box.gif" alt="silicon-box demo" height="48">
+
+A small [ratatui](https://ratatui.rs) TUI that builds and manages QEMU VMs
+for running AI coding agents.
+
+## Why does this project exist?
+I was looking into using sbx docker to seal off opencode AI agents from running shell commands that read my files outside the bounds of the project. I saw you needed an account at the time I started this project. This project was created in response to that information. I hope you all enjoy and can use the project for yourselves.
+
+## Why choose Arch btw?
+It was as minimal as I needed it. This project doesn't need all the gadgets and whistles of Ubuntu or Omarchy.
+Since it is making a VM that will take up space on the computer, every kb counts.
+Bonus, you get to say "I run arch btw"
+
+## Build and run
+
+```
+cargo build --release
+./target/release/silicon-box
+```
+
+Or use the platform build scripts, which put the binary in `dist/`:
+
+| platform | script |
+|----------|--------|
+| Linux    | `./build-scripts/build-linux.sh` |
+| macOS    | `./build-scripts/build-macos.sh` |
+| Windows  | `build-scripts/build-windows.cmd` (or `build-scripts/build-windows.ps1`) |
+
+"Full" bundles (include QEMU so nothing must be installed):
+
+| platform | script |
+|----------|--------|
+| Linux    | `./build-scripts/build-linux-full.sh` (tarball with QEMU + libraries) |
+| macOS    | `./build-scripts/build-macos-full.sh` (needs `brew install qemu`) |
+| Windows  | `build-scripts/build-windows-full.ps1` (needs QEMU for Windows on PATH) |
+
+The TUI builds everywhere, but USB device discovery reads Linux sysfs
+(`/sys/bus/usb/devices`), so the USB checklist is empty on macOS and
+Windows.
+
+## Requirements
+
+Building:
+- Rust toolchain (`cargo`, `rustc`) and a C toolchain (`cc`) - SQLite is bundled and compiled
+
+Running / creating VMs:
+- QEMU: `qemu-system-x86_64` and `qemu-img`
+- `bsdtar` (libarchive), `curl`, `bash`, coreutils
+- KVM (`/dev/kvm`) with virtualization enabled for usable speed
+- The Arch ISO (downloaded once into `~/.local/share/silicon-box/`) and roughly 15 GB free disk
+- Linux for USB device discovery (reads sysfs); the TUI itself builds on macOS and Windows too
+
+No Python is required.
+
+## Start screen
+
+- **New** - create a new VM (`vm.qcow2` in the current folder).
+- **List** - VMs are tracked in a registry
+  (`~/.local/share/silicon-box/registry.db`, SQLite) with their name and
+  location. Missing images are shown in red and can be removed from the
+  list (this never deletes the image). At the bottom you can import an
+  existing `.qcow2`. Selecting a VM opens **Edit** / **Extract**.
+- **Settings** - toggle **Vim** or **Regular keyboard** mode (mouse works
+  in both; vim mode shows the current mode - `NORMAL`, `INSERT`,
+  `VISUAL`, `VISUAL LINE`, `VISUAL BLOCK` - in the footer), pick a theme,
+  toggle the banner, edit the defaults and **Check for updates**: it lists
+  pending pacman updates and compares the local Arch ISO with the mirror.
+  `d` downloads a newer ISO as `.new` and only swaps it in once the
+  download has finished (the old one becomes
+  `archlinux-x86_64.iso.old-<date>`); after the next successful appliance
+  boot the app asks whether to remove the old ISO - if you keep it, it is
+  never used again and can be deleted by hand.
+
+### Set defaults / Profiles
+
+Defaults come in profiles: **Generic Default** (the plain defaults:
+disk, RAM, tool, user, password, packages, **VM folder**, extract command
+and **ISO folder** - changing a folder moves the Arch ISO along) plus any
+saved profiles. Inside a profile you edit the same nine values; `Reset
+all to app defaults` only resets that profile.
+
+- `n` creates a profile: type a name and `Tab` through what it starts
+  from (Generic Default, an existing profile or Empty).
+- A name that already exists asks to either **overwrite** it or save as
+  the next version (`rust v2`, `rust v3`, ...).
+- `d` deletes a profile (Generic Default cannot be deleted).
+- The first run seeds language presets for the top-10 languages (Python,
+  JavaScript/TypeScript, Java, C/C++, C#, Go, Rust, PHP, Ruby, Kotlin),
+  each as `(min)` and `(recommended)`; `Restore language presets` brings
+  back any that were deleted.
+
+Profiles only affect **new** VMs: the wizard starts by asking which one
+to pre-fill from.
+
+### Edit
+
+- **Expand** - add space to the disk (partition/filesystem grown offline
+  from the Arch ISO appliance, the VM is never booted).
+- **Edit USBs** - checklist of host USB devices, pre-checked for the ones
+  already passed through; unchecking removes access.
+- **Edit connectivity** - All / Internet only / Intranet only / None,
+  applied to the launch script and the guest firewall offline.
+- **Edit memory** - change the RAM.
+
+### Extract
+
+Copies a file or folder out of the VM image: the disk is mounted
+read-only in the Arch ISO appliance and the destination folder is shared
+in via 9p, so only the extracted data needs free space (no image copy,
+not 2x). Size is checked before copying. If it cannot extract, it tells
+you to ask AI to do it at that path.
+
+## New VM wizard
+
+1. **Profile** - Generic Default or a saved profile; the wizard is
+   pre-filled from it (the last used one is pre-selected)
+2. **Disk size** (GiB, at least 6)
+3. **RAM** (GiB, 1-128)
+4. **Network access**: All / Internet only / Intranet only / None
+5. **USB passthrough**: y/n, then a checklist of the host USB devices
+6. **Account**: username, password, root password, auto login
+   (passwords are masked; the eye toggle reveals them - click it or press
+   Space in normal mode)
+7. **GUI application?** - if yes, `weston` + `mesa` are installed;
+   Weston Headless (`weston --backend=headless-backend.so`) is the
+   recommended way to test GUI apps headlessly and take screenshots
+8. **Extra packages** - comma separated; they are resolved inside the VM
+   (pacman first, then the AUR) and a broken one is skipped
+9. **Launch script name** - defaults to `run-{SIZE}GB-{A|I|L|N}.sh`
+   (A=All, I=Internet only, L=LAN only, N=None); existing files get a
+   `-1`, `-2`, ... suffix
+10. **Confirm** - then the TUI runs the install and streams the progress
+
+Navigation is vim-flavoured: `j`/`k` move, `h`/Esc go back, `g`/`G` jump.
+On the account screen `Esc` switches between INSERT and NORMAL mode,
+`i` edits, `Ctrl-W`/`Ctrl-U` delete a word/line.
+
+## Output
+
+`run-vm.sh` boots the VM (serial console, login as the configured user).
+`install-vm.sh` is the unattended installer: it creates the disk,
+downloads the Arch ISO if needed, boots the live environment and installs
+Arch + Ai Coding Agents over the serial console.
+
+The guest gets an AI coding agent, `base-devel`, the language packages of the chosen
+profile (the Rust profiles add `rustup` and set up its stable toolchain),
+USB tooling (`usbutils`, `libusb`) when USB devices are selected, and
+wireless tooling (`iwd`, `linux-firmware`, `wireless-regdb`) when network
+access is enabled. Firewall rules follow the network mode:
+
+| mode           | egress policy                     |
+|----------------|-----------------------------------|
+| All            | unrestricted                      |
+| Internet only  | private/LAN destinations dropped  |
+| Intranet only  | only private destinations allowed |
+| None           | no network device at all          |
+
+See **Requirements** below.
+
+## CI and releases
+
+Workflow files are included for GitHub Actions (`.github/workflows/`),
+Forgejo Actions (`.forgejo/workflows/`) and GitLab CI (`.gitlab-ci.yml`).
+
+Every pull request into `main` runs:
+
+- `cargo test --all-targets`
+- coverage with `cargo llvm-cov`, which fails below **85% line coverage**
+- a release build
+
+Require those checks in branch protection for `main` so a merge cannot happen
+while they fail (GitHub and Forgejo: protected branch with required status
+checks; GitLab: "Pipelines must succeed" merge check).
+
+A merge to `main` reads the version from `Cargo.toml`, creates the
+`v<version>` tag and release (skipped if the tag already exists) and attaches:
+
+- the standard binaries from `build-scripts/build-linux.sh`,
+  `build-scripts/build-macos.sh` and `build-scripts/build-windows.ps1`
+- the bundled Linux tarball from `build-scripts/build-linux-full.sh` (QEMU included)
+
+The macOS and Windows bundled builds are commented out in the workflows until
+the runners have QEMU. Bump the version in `Cargo.toml` to cut the next
+release. The GitHub workflow builds the standard release on all three
+operating systems; the GitLab and Forgejo configs build Linux by default and
+keep macOS/Windows jobs commented out until runners for them are registered.
+
+## Support
+
+I'd really appreciate just a star on the repo, but if you want to contribute monetarily to the project, you can buy me a coffee: https://buymeacoffee.com/YuseiRun

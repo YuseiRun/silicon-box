@@ -1,0 +1,146 @@
+# GitLab CI - same checks and release behaviour as the GitHub / Forgejo
+# workflows. Merge requests into main run the tests and the 85% coverage gate;
+# merges to main build and publish the release.
+
+stages:
+  - test
+  - build
+  - release
+
+variables:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+default:
+  image: rust:latest
+  cache:
+    key: "$CI_COMMIT_REF_SLUG"
+    paths:
+      - target/
+      - .cargo/
+
+test:
+  stage: test
+  script:
+    - cargo test --all-targets --locked
+
+coverage:
+  stage: test
+  before_script:
+    - apt-get update && apt-get install -y --no-install-recommends curl ca-certificates
+    - rustup component add llvm-tools-preview
+    - mkdir -p "$HOME/.cargo/bin"
+    - |
+      if ! command -v cargo-llvm-cov >/dev/null; then
+        curl -LsSf https://github.com/taiki-e/cargo-llvm-cov/releases/latest/download/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz \
+          | tar xzf - -C "$HOME/.cargo/bin"
+      fi
+    - export PATH="$HOME/.cargo/bin:$PATH"
+  script:
+    - cargo llvm-cov --all-targets --locked --fail-under-lines 85 --lcov --output-path lcov.info
+  artifacts:
+    when: always
+    paths:
+      - lcov.info
+    expire_in: 1 week
+
+build-linux:
+  stage: build
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+  script:
+    - ./build-scripts/build-linux.sh
+  artifacts:
+    paths:
+      - dist/silicon-box-linux-*
+    expire_in: never
+
+build-linux-full:
+  stage: build
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+  script:
+    - apt-get update && apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils
+    - bash ./build-scripts/build-linux-full.sh
+  artifacts:
+    paths:
+      - dist/silicon-box-linux-full.tar.gz
+    expire_in: never
+
+# macOS / Windows builds need runners with those operating systems and, for the
+# bundled variants, QEMU installed. Uncomment once such runners are available.
+#
+# build-macos:
+#   stage: build
+#   tags: [macos]
+#   rules:
+#     - if: '$CI_COMMIT_BRANCH == "main"'
+#   script:
+#     - ./build-scripts/build-macos.sh
+#   artifacts:
+#     paths:
+#       - dist/silicon-box-macos-*
+#     expire_in: never
+#
+# build-macos-full:
+#   stage: build
+#   tags: [macos]
+#   rules:
+#     - if: '$CI_COMMIT_BRANCH == "main"'
+#   script:
+#     - brew install qemu
+#     - bash ./build-scripts/build-macos-full.sh
+#   artifacts:
+#     paths:
+#       - dist/silicon-box-macos-full.tar.gz
+#     expire_in: never
+#
+# build-windows:
+#   stage: build
+#   tags: [windows]
+#   rules:
+#     - if: '$CI_COMMIT_BRANCH == "main"'
+#   script:
+#     - powershell -NoProfile -ExecutionPolicy Bypass -File ./build-scripts/build-windows.ps1
+#   artifacts:
+#     paths:
+#       - dist/silicon-box-windows-*.exe
+#     expire_in: never
+#
+# build-windows-full:
+#   stage: build
+#   tags: [windows]
+#   rules:
+#     - if: '$CI_COMMIT_BRANCH == "main"'
+#   script:
+#     - powershell -NoProfile -ExecutionPolicy Bypass -File ./build-scripts/build-windows-full.ps1
+#   artifacts:
+#     paths:
+#       - dist/silicon-box-windows-full.zip
+#     expire_in: never
+
+release:
+  stage: release
+  image: registry.gitlab.com/gitlab-org/release-cli:latest
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+  needs:
+    - job: build-linux
+      artifacts: true
+    - job: build-linux-full
+      artifacts: true
+  script:
+    - apk add --no-cache curl
+    - VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+    - test -n "$VERSION"
+    - TAG="v$VERSION"
+    - |
+      if curl -sf -H "JOB-TOKEN: $CI_JOB_TOKEN" "$CI_API_V4_URL/projects/$CI_PROJECT_ID/repository/tags/$TAG" >/dev/null; then
+        echo "Tag $TAG already exists - skipping release"
+        exit 0
+      fi
+    - |
+      release-cli create --name "$TAG" --tag-name "$TAG" --ref "$CI_COMMIT_SHA" \
+        --description "Automated release $TAG" \
+        --assets-link "{\"name\":\"silicon-box-linux-x86_64\",\"url\":\"$CI_PROJECT_URL/-/jobs/artifacts/$CI_COMMIT_SHA/raw/dist/silicon-box-linux-x86_64?job=build-linux\"}" \
+        --assets-link "{\"name\":\"silicon-box-linux-full.tar.gz\",\"url\":\"$CI_PROJECT_URL/-/jobs/artifacts/$CI_COMMIT_SHA/raw/dist/silicon-box-linux-full.tar.gz?job=build-linux-full\"}"

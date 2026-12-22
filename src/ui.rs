@@ -1,0 +1,2692 @@
+use ratatui::{
+    layout::{Constraint, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph, Wrap},
+    Frame,
+};
+
+use crate::{
+    app::{
+        default_vm_dir, App, Editor, Job, NetMode, Step, ACCOUNT_FIELDS, DEFAULT_EXTRACT_COMMAND,
+        DEFAULT_KEYS, INITIAL_DISK, INITIAL_RAM,
+    },
+    generate,
+    input::{Mode, TextInput},
+    profiles,
+    theme,
+    packages::{PackageCheck, Source},
+};
+
+const SIDEBAR_WIDTH: u16 = 32;
+
+fn dim() -> Style {
+    Style::default().add_modifier(Modifier::DIM)
+}
+
+fn bold() -> Style {
+    Style::default().add_modifier(Modifier::BOLD)
+}
+
+fn accent() -> Style {
+    Style::default().fg(theme::theme().accent)
+}
+
+fn heading(text: &str) -> Line<'static> {
+    Line::from(Span::styled(
+        text.to_string(),
+        accent().add_modifier(Modifier::BOLD),
+    ))
+}
+
+fn push_error(lines: &mut Vec<Line<'static>>, app: &App) {
+    if let Some(err) = &app.error {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!("  ! {err}"),
+            Style::default().fg(theme::theme().error),
+        )));
+    }
+}
+
+fn mask(value: &str, shown: bool) -> String {
+    if shown {
+        value.to_string()
+    } else {
+        "*".repeat(value.chars().count())
+    }
+}
+
+pub fn draw(frame: &mut Frame, app: &mut App) {
+    app.eye_hits = [None, None];
+
+    let area = frame.area();
+    let outer = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(accent());
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+    draw_banner(frame, app, area);
+
+    let show_logo = inner.height >= 20 && inner.width >= 51;
+    let rows = Layout::vertical([
+        Constraint::Length(if show_logo { 6 } else { 0 }),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+
+    if show_logo {
+        draw_logo(frame, rows[0]);
+    }
+
+    let body = rows[1];
+    match app.step {
+        Step::Installing => draw_installing(frame, app, body),
+        Step::Done => draw_done(frame, app, body),
+        Step::Start => draw_start(frame, app, body),
+        Step::List => draw_list(frame, app, body),
+        Step::Settings => draw_settings(frame, app, body),
+        Step::Updates => draw_updates(frame, app, body),
+        Step::Themes => draw_themes(frame, app, body),
+        Step::Defaults => draw_defaults(frame, app, body),
+        Step::DefaultEdit => draw_default_edit(frame, app, body),
+        Step::Profiles => draw_profiles(frame, app, body),
+        Step::ProfileSelect => draw_profile_select(frame, app, body),
+        Step::ProfileName => draw_profile_name(frame, app, body),
+        Step::ProfileConflict => draw_profile_conflict(frame, app, body),
+        Step::VmMenu => draw_vm_menu(frame, app, body),
+        Step::ExpandSize => draw_expand(frame, app, body),
+        _ => {
+            let cols =
+                Layout::horizontal([Constraint::Min(30), Constraint::Length(SIDEBAR_WIDTH)])
+                    .split(body);
+            match app.step {
+                Step::DiskSize => draw_disk_size(frame, app, cols[0]),
+                Step::RamSize => draw_ram(frame, app, cols[0]),
+                Step::Network => draw_network(frame, app, cols[0]),
+                Step::UsbAsk => draw_usb_ask(frame, app, cols[0]),
+                Step::UsbSelect => draw_usb_select(frame, app, cols[0]),
+                Step::Account => draw_account(frame, app, cols[0]),
+                Step::GuiAsk => draw_gui_ask(frame, app, cols[0]),
+                Step::EditorAsk => draw_editor_ask(frame, app, cols[0]),
+                Step::ToolSelect => draw_tool_select(frame, app, cols[0]),
+                Step::Packages => draw_packages(frame, app, cols[0]),
+                Step::FileName => draw_filename(frame, app, cols[0]),
+                Step::Nickname => draw_nickname(frame, app, cols[0]),
+                Step::EditNickname => draw_edit_nickname(frame, app, cols[0]),
+                Step::ConnectScript => draw_connect_script(frame, app, cols[0]),
+                Step::Confirm => draw_confirm(frame, app, cols[0]),
+                Step::EditMenu => draw_edit_menu(frame, app, cols[0]),
+                Step::EditUsb => draw_edit_usb(frame, app, cols[0]),
+                Step::EditNet => draw_edit_net(frame, app, cols[0]),
+                Step::EditMemory => draw_edit_memory(frame, app, cols[0]),
+                Step::ImportPath => draw_import(frame, app, cols[0]),
+                Step::RelinkPath => draw_relink(frame, app, cols[0]),
+                Step::ExtractPath => draw_extract_path(frame, app, cols[0]),
+                Step::ExtractDest => draw_extract_dest(frame, app, cols[0]),
+                Step::ExtractCommand => draw_extract_command(frame, app, cols[0]),
+                Step::InjectPaths => draw_inject_paths(frame, app, cols[0]),
+                Step::InjectDest => draw_inject_dest(frame, app, cols[0]),
+                _ => {}
+            }
+            draw_sidebar(frame, app, cols[1]);
+        }
+    }
+
+    if let Some(path) = &app.extract_overwrite {
+        draw_toast(
+            frame,
+            body,
+            "Overwrite?",
+            vec![Line::from(Span::styled(
+                format!("{path} already exists and will be overwritten."),
+                Style::default().fg(theme::theme().error),
+            ))],
+            Line::from(vec![
+                Span::styled("[Enter]", accent().add_modifier(Modifier::BOLD)),
+                Span::raw(" continue   "),
+                Span::styled("[Esc]", accent().add_modifier(Modifier::BOLD)),
+                Span::raw(" go back"),
+            ]),
+        );
+    }
+
+    draw_footer(frame, app, rows[2]);
+}
+
+/// Floating message drawn on top of the current view. The key hint is drawn
+/// on the bottom border (like the banner on the main frame), so a wrapping
+/// message can never push it out of the box.
+fn draw_toast(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    lines: Vec<Line<'static>>,
+    hint: Line<'static>,
+) {
+    let width = area.width.saturating_sub(4).min(70).max(20).min(area.width);
+    let height = (lines.len() as u16 + 2).min(area.height);
+    let rect = Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height + 2),
+        width,
+        height,
+    );
+
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(
+            Style::default()
+                .fg(theme::theme().error)
+                .add_modifier(Modifier::BOLD),
+        )
+        .title(format!(" {title} "));
+    frame.render_widget(
+        Paragraph::new(lines).block(block).wrap(Wrap { trim: true }),
+        rect,
+    );
+
+    // one space of padding on each side so the hint reads as a gap in the border
+    let mut spans = vec![Span::raw(" ")];
+    spans.extend(hint.spans);
+    spans.push(Span::raw(" "));
+    let hint = Line::from(spans);
+    let hint_width = (hint.width() as u16).min(rect.width.saturating_sub(2));
+    if hint_width > 0 {
+        let x = rect.x + 1 + rect.width.saturating_sub(2).saturating_sub(hint_width) / 2;
+        let hint_area = Rect::new(x, rect.y + rect.height - 1, hint_width, 1);
+        frame.render_widget(Paragraph::new(hint), hint_area);
+    }
+}
+
+fn draw_logo(frame: &mut Frame, area: Rect) {
+    const TEXT: &str = "SILICON BOX";
+    let colors = theme::theme().logo;
+
+    let width = TEXT.chars().count() * 4 - 1;
+    if (area.width as usize) < width + 2 {
+        let line = Line::from(Span::styled(TEXT, accent().add_modifier(Modifier::BOLD))).centered();
+        frame.render_widget(Paragraph::new(line), area);
+        return;
+    }
+
+    let mut lines = Vec::new();
+    for (row, color) in colors.iter().enumerate() {
+        let mut text = String::new();
+        for (i, c) in TEXT.chars().enumerate() {
+            if i > 0 {
+                text.push(' ');
+            }
+            text.push_str(letter(c)[row]);
+        }
+        lines.push(
+            Line::from(Span::styled(
+                text,
+                Style::default().fg(*color).add_modifier(Modifier::BOLD),
+            ))
+            .centered(),
+        );
+    }
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn letter(c: char) -> [&'static str; 5] {
+    match c {
+        'S' => ["███", "█  ", "███", "  █", "███"],
+        'I' => ["███", " █ ", " █ ", " █ ", "███"],
+        'L' => ["█  ", "█  ", "█  ", "█  ", "███"],
+        'C' => ["███", "█  ", "█  ", "█  ", "███"],
+        'O' => ["███", "█ █", "█ █", "█ █", "███"],
+        'N' => ["█ █", "███", "█ █", "█ █", "█ █"],
+        'E' => ["███", "█  ", "███", "█  ", "███"],
+        'B' => ["██ ", "█ █", "██ ", "█ █", "██ "],
+        'X' => ["█ █", "█ █", " █ ", "█ █", "█ █"],
+        ' ' => [" ", " ", " ", " ", " "],
+        _ => ["   ", "   ", "   ", "   ", "   "],
+    }
+}
+
+fn now_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
+/// How long each banner message is shown.
+pub const BANNER_ROTATE_MS: u128 = 7000;
+const BANNER_FADE_MS: u128 = 900;
+
+/// Fade in/out level for the banner: 0 (invisible) ..= 5 (full).
+pub fn banner_level(millis: u128) -> u8 {
+    let phase = millis % BANNER_ROTATE_MS;
+    let level = if phase < BANNER_FADE_MS {
+        phase * 6 / BANNER_FADE_MS
+    } else if phase + BANNER_FADE_MS > BANNER_ROTATE_MS {
+        (BANNER_ROTATE_MS - phase) * 6 / BANNER_FADE_MS
+    } else {
+        6
+    };
+    level.min(5) as u8
+}
+
+fn shade(rgb: (u8, u8, u8), level: u8) -> Color {
+    let scale = level as u16 * 255 / 5;
+    Color::Rgb(
+        (rgb.0 as u16 * scale / 255) as u8,
+        (rgb.1 as u16 * scale / 255) as u8,
+        (rgb.2 as u16 * scale / 255) as u8,
+    )
+}
+
+/// One frame of the rotating bottom banner. `width` is the full frame width.
+pub fn banner_line(millis: u128, width: u16) -> Line<'static> {
+    const STAR: [char; 6] = ['✶', '✸', '✹', '✺', '✹', '✸'];
+    const GEAR: [char; 4] = ['✢', '✣', '✤', '✥'];
+    const PULSE: [u8; 4] = [80, 160, 255, 160];
+
+    let level = banner_level(millis);
+    let (icon, color, text) = match (millis / BANNER_ROTATE_MS) as usize % 3 {
+        0 => (
+            STAR[(millis / 400) as usize % STAR.len()],
+            (255, 220, 0),
+            "If you like this Project, please star on Github",
+        ),
+        1 => {
+            let pulse = PULSE[(millis / 250) as usize % PULSE.len()];
+            (
+                '♥',
+                (pulse, 40, 40),
+                "If you want you can donate to this project, see how within the README",
+            )
+        }
+        _ => (
+            GEAR[(millis / 300) as usize % GEAR.len()],
+            (0, 220, 255),
+            "You can turn off this banner in settings",
+        ),
+    };
+
+    let icon_span = Span::styled(
+        format!(" {icon} "),
+        Style::default()
+            .fg(shade(color, level))
+            .add_modifier(Modifier::BOLD),
+    );
+    let text_span = Span::styled(
+        format!("{text} "),
+        Style::default().fg(shade((220, 220, 220), level)),
+    );
+    let full = format!(" {icon} {text} ");
+    if (width as usize) >= full.chars().count() + 4 {
+        Line::from(vec![icon_span, text_span])
+    } else {
+        Line::from(icon_span)
+    }
+}
+
+/// Overwrite the centered part of the bottom border with the banner.
+fn draw_banner(frame: &mut Frame, app: &App, area: Rect) {
+    if !app.banner || matches!(app.step, Step::Installing | Step::Confirm) {
+        return;
+    }
+    let millis = now_millis();
+    if banner_level(millis) == 0 {
+        return;
+    }
+    let line = banner_line(millis, area.width);
+    let width = (line.width() as u16).min(area.width);
+    let x = area.x + 1 + area.width.saturating_sub(2).saturating_sub(width) / 2;
+    let rect = Rect::new(x, area.y + area.height.saturating_sub(1), width, 1);
+    frame.render_widget(Paragraph::new(line), rect);
+}
+
+fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
+    let hints = match app.step {
+        Step::Start => "j/k: choose   Enter: select   Esc: quit",
+        Step::List => "j/k: choose   Enter: open/import   y/n: remove missing   h/Esc: back",
+        Step::Settings => "j/k: choose   Enter: select   h/Esc: back",
+        Step::Updates => "r: check again   d: download the new ISO   h/Esc: back",
+        Step::Themes => "j/k: preview   Enter: keep   h/Esc: revert",
+        Step::Defaults => "j/k: choose   Enter: edit   h/Esc: back",
+        Step::DefaultEdit => "type a value   Enter: save   h/Esc: cancel",
+        Step::Profiles => "j/k: choose   Enter: edit   n: new   d: delete   h/Esc: back",
+        Step::ProfileSelect => "j/k: choose   Enter: use this profile   h/Esc: back",
+        Step::ProfileName => "type a name   Tab: start from   Enter: save   h/Esc: back",
+        Step::ProfileConflict => "o: overwrite   v: add a version   Esc: back",
+        Step::VmMenu => "j/k: choose   Enter: select   h/Esc: back",
+        Step::ImportPath => "type a path   Tab: complete   Enter: import   h/Esc: back",
+        Step::RelinkPath => "type the new path   Enter: reconnect   h/Esc: back",
+        Step::ExtractPath => "type a path   Up/Down: history   Tab: focus   Ctrl-E: command   Enter: next",
+        Step::ExtractDest => "type a path   Tab: complete   Enter: extract   h/Esc: back",
+        Step::ExtractCommand => "Enter: save for this VM   Ctrl-G: all VMs   Ctrl-D: reset   Esc: cancel",
+        Step::InjectPaths => "type paths   Tab: complete   Enter: check / continue   h/Esc: back",
+        Step::InjectDest => "type a path   Enter: inject   h/Esc: back",
+        Step::DiskSize => "Enter: next   Esc: quit   Ctrl-U: clear",
+        Step::RamSize => "Enter: next   h/Esc: back   Ctrl-U: clear",
+        Step::Network => "j/k: choose   Enter: next   h/Esc: back",
+        Step::UsbAsk => "y/n   h/Esc: back",
+        Step::GuiAsk => "y/n   h/Esc: back",
+        Step::EditorAsk => "j/k: choose   Enter: next   h/Esc: back",
+        Step::ToolSelect => "j/k: choose   Enter: next   h/Esc: back",
+        Step::UsbSelect => "j/k: move   Space: toggle   Enter: done   h/Esc: back",
+        Step::Account => "Tab/j/k: field   i/Enter: edit   Space: reveal   Esc: normal/back",
+        Step::Packages => "type packages   Enter: check / continue   h/Esc: back",
+        Step::FileName => "Enter: accept   h/Esc: back   Ctrl-U: clear",
+        Step::Nickname => "type a nickname   Enter: next   h/Esc: back",
+        Step::EditNickname => "type a nickname   Enter: save   h/Esc: back",
+        Step::ConnectScript => "j/k: choose   Enter: connect   h/Esc: back",
+        Step::Confirm => "Enter: create the VM now   s: only save scripts   h/Esc: back",
+        Step::EditMenu => "j/k: choose   Enter: select   h/Esc: back",
+        Step::EditUsb => "j/k: move   Space: toggle   Enter: apply   h/Esc: back",
+        Step::EditNet => "j/k: choose   Enter: apply   h/Esc: back",
+        Step::EditMemory => "type GiB   Enter: apply   h/Esc: back   Ctrl-U: clear",
+        Step::ExpandSize => "Enter: expand   h/Esc: back   Ctrl-U: clear",
+        Step::Installing => match app.install.as_ref().map(|state| state.job) {
+            Some(Job::Expand) => "expanding the disk... this takes a few minutes",
+            Some(Job::EditNet) => "updating connectivity... this takes a minute",
+            Some(Job::Extract) => "extracting files from the VM... this takes a few minutes",
+            Some(Job::UpdateIso) => "downloading the new Arch ISO...",
+            _ => "installing the VM... this can take 10-20 minutes",
+        },
+        Step::Done => {
+            if app.iso_removal_prompt.is_some() {
+                "y: remove the old ISO   n: keep it   Esc: exit"
+            } else {
+                "Esc: exit   any other key: back to the menu"
+            }
+        }
+    };
+    let text = if app.vim_mode {
+        format!(" [{}]  {hints}", app.current_mode().label())
+    } else {
+        format!(" {hints}")
+    };
+    frame.render_widget(Paragraph::new(text).style(dim()), area);
+}
+
+fn draw_start(frame: &mut Frame, app: &App, area: Rect) {
+    let rows = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Length(3),
+        Constraint::Min(1),
+    ])
+    .split(area);
+
+    frame.render_widget(
+        Paragraph::new(vec![
+            heading("Welcome"),
+            Line::from(""),
+            Line::from("Create a new VM or add space to an existing one."),
+        ]),
+        rows[0],
+    );
+
+    let items = vec![
+        ListItem::new("New      - create a new VM"),
+        ListItem::new("List     - boot, edit or extract from a VM"),
+        ListItem::new("Settings - keyboard mode, defaults"),
+    ];
+    let list = List::new(items)
+        .highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(theme::theme().accent)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("> ");
+    let mut state = ListState::default().with_selected(Some(app.start_index));
+    frame.render_stateful_widget(list, rows[1], &mut state);
+
+    let mut info = Vec::new();
+    if let Some((path, size)) = &app.found_vm {
+        info.push(Line::from(Span::styled(
+            format!(
+                "Found in this folder: {} ({} GiB)",
+                path.file_name().unwrap_or_default().to_string_lossy(),
+                size >> 30
+            ),
+            dim(),
+        )));
+    }
+    push_error(&mut info, app);
+    frame.render_widget(Paragraph::new(info).wrap(Wrap { trim: false }), rows[2]);
+}
+
+fn draw_expand(frame: &mut Frame, app: &App, area: Rect) {
+    let mut lines = vec![heading("Expand VM"), Line::from("")];
+    match &app.found_vm {
+        Some((path, size)) => {
+            lines.push(recap_line("Disk", &path.display().to_string()));
+            lines.push(recap_line("Current size", &format!("{} GiB", size >> 30)));
+        }
+        None => lines.push(Line::from(Span::styled(
+            "No .qcow2 VM found in this folder.",
+            Style::default().fg(theme::theme().error),
+        ))),
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled("New TOTAL size: ", bold()),
+        Span::styled(
+            format!("{}_", app.expand_input),
+            Style::default()
+                .fg(theme::theme().input)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  GiB", dim()),
+    ]));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "The disk grows on the host; the partition and filesystem are grown",
+        dim(),
+    )));
+    lines.push(Line::from(Span::styled(
+        "offline from the Arch ISO appliance - the installed VM is never booted.",
+        dim(),
+    )));
+    push_error(&mut lines, app);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
+    let rows = Layout::vertical([
+        Constraint::Length(4),
+        Constraint::Min(1),
+        Constraint::Length(if app.confirm_remove.is_some() { 5 } else { 0 }),
+    ])
+    .split(area);
+
+    frame.render_widget(
+        Paragraph::new(vec![
+            heading("VMs"),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("Registry: ", dim()),
+                Span::raw("~/.local/share/silicon-box/registry.db"),
+            ]),
+            Line::from(""),
+        ]),
+        rows[0],
+    );
+
+    let mut items: Vec<ListItem> = app
+        .vms
+        .iter()
+        .map(|vm| {
+            if vm.exists() {
+                ListItem::new(Line::from(vec![
+                    Span::styled(
+                        format!("{:<20} ", vm.name),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(vm.path.display().to_string(), dim()),
+                ]))
+            } else {
+                ListItem::new(Line::from(vec![
+                    Span::styled(
+                        format!("{:<20} ", vm.name),
+                        Style::default().fg(theme::theme().error).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{}  (not found - recommend removing)", vm.path.display()),
+                        Style::default().fg(theme::theme().error),
+                    ),
+                ]))
+            }
+        })
+        .collect();
+    items.push(ListItem::new(Line::from(vec![
+        Span::styled("+ Import ", accent().add_modifier(Modifier::BOLD)),
+        Span::raw("a QEMU VM file (.qcow2)"),
+    ])));
+
+    let list = List::new(items)
+        .block(
+            Block::default()
+                .borders(Borders::BOTTOM)
+                .border_style(dim()),
+        )
+        .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+        .highlight_symbol("> ");
+    let mut state = ListState::default().with_selected(Some(app.list_index));
+    frame.render_stateful_widget(list, rows[1], &mut state);
+
+    if app.confirm_remove.is_some() {
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from(Span::styled(
+                    "This does not delete the image, it only removes it from the in-app list.",
+                    Style::default().fg(theme::theme().input),
+                )),
+                Line::from(Span::styled(
+                    "If you want to delete a VM you will need to locate and delete it.",
+                    Style::default().fg(theme::theme().input),
+                )),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled("[r]", accent().add_modifier(Modifier::BOLD)),
+                    Span::raw(" reconnect     "),
+                    Span::styled("[y]", accent().add_modifier(Modifier::BOLD)),
+                    Span::raw(" remove from list     "),
+                    Span::styled("[n]", accent().add_modifier(Modifier::BOLD)),
+                    Span::raw(" keep"),
+                ]),
+            ])
+            .wrap(Wrap { trim: false }),
+            rows[2],
+        );
+    }
+}
+
+fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
+    let rows = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).split(area);
+    frame.render_widget(Paragraph::new(vec![heading("Settings"), Line::from("")]), rows[0]);
+
+    let items = vec![
+        ListItem::new("Set defaults"),
+        ListItem::new("Check for updates"),
+        ListItem::new(format!("Theme: {}", theme::THEMES[app.theme_index].name)),
+        ListItem::new(format!(
+            "Keyboard mode: {}",
+            if app.vim_mode { "Vim" } else { "Regular" }
+        )),
+        ListItem::new(format!(
+            "Banner: {}",
+            if app.banner { "on" } else { "off" }
+        )),
+        ListItem::new("Back"),
+    ];
+    let list = List::new(items)
+        .highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(theme::theme().accent)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("> ");
+    let mut state = ListState::default().with_selected(Some(app.settings_index));
+    frame.render_stateful_widget(list, rows[1], &mut state);
+}
+
+fn draw_updates(frame: &mut Frame, app: &App, area: Rect) {
+    let rows = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).split(area);
+    frame.render_widget(
+        Paragraph::new(vec![
+            heading("Check for updates"),
+            Line::from(Span::styled(
+                "r: check again   d: download the new ISO   h/Esc: back",
+                dim(),
+            )),
+        ]),
+        rows[0],
+    );
+
+    let mut lines: Vec<Line> = Vec::new();
+
+    lines.push(Line::from(Span::styled(
+        "System packages",
+        accent().add_modifier(Modifier::BOLD),
+    )));
+    if let Some(err) = &app.pacman_updates_error {
+        lines.push(Line::from(Span::styled(
+            format!("  ! {err}"),
+            Style::default().fg(theme::theme().error),
+        )));
+    } else if app.pacman_updates.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  up to date",
+            Style::default().fg(theme::theme().success),
+        )));
+    } else {
+        lines.push(Line::from(format!(
+            "  {} package(s) can be updated:",
+            app.pacman_updates.len()
+        )));
+        for name in app.pacman_updates.iter().take(8) {
+            lines.push(Line::from(format!("    {name}")));
+        }
+        if app.pacman_updates.len() > 8 {
+            lines.push(Line::from(Span::styled(
+                format!("    ... and {} more", app.pacman_updates.len() - 8),
+                dim(),
+            )));
+        }
+    }
+    lines.push(Line::from(Span::styled(
+        "  AUR packages are not checked (no yay on the host).",
+        dim(),
+    )));
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Arch ISO",
+        accent().add_modifier(Modifier::BOLD),
+    )));
+    lines.push(recap_line("ISO folder", &app.iso_dir.display().to_string()));
+    lines.push(recap_line(
+        "Installed",
+        &app.iso_local_date
+            .clone()
+            .unwrap_or_else(|| "none".to_string()),
+    ));
+    if let Some(err) = &app.iso_check_error {
+        lines.push(Line::from(Span::styled(
+            format!("  ! {err}"),
+            Style::default().fg(theme::theme().error),
+        )));
+    } else if let Some(latest) = &app.iso_latest_date {
+        lines.push(recap_line("Mirror", latest));
+        if app.can_download_iso() {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  new ISO {latest} available "),
+                    Style::default()
+                        .fg(theme::theme().input)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("- press d to download it", dim()),
+            ]));
+        } else {
+            lines.push(Line::from(Span::styled(
+                "  up to date",
+                Style::default().fg(theme::theme().success),
+            )));
+        }
+    }
+
+    if let Some(notice) = &app.notice {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            notice.clone(),
+            Style::default().fg(theme::theme().success),
+        )));
+    }
+    push_error(&mut lines, app);
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), rows[1]);
+}
+
+fn draw_themes(frame: &mut Frame, app: &App, area: Rect) {
+    let rows = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).split(area);
+    frame.render_widget(
+        Paragraph::new(vec![
+            heading("Theme"),
+            Line::from(Span::styled(
+                "Move to preview, Enter to keep, Esc to revert.",
+                dim(),
+            )),
+        ]),
+        rows[0],
+    );
+    let items: Vec<ListItem> = theme::THEMES
+        .iter()
+        .map(|theme| ListItem::new(theme.name))
+        .collect();
+    let list = List::new(items)
+        .highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(theme::theme().accent)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("> ");
+    let mut state = ListState::default().with_selected(Some(app.theme_index));
+    frame.render_stateful_widget(list, rows[1], &mut state);
+}
+
+fn draw_defaults(frame: &mut Frame, app: &App, area: Rect) {
+    let rows = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(1),
+        Constraint::Length(2),
+    ])
+    .split(area);
+    frame.render_widget(
+        Paragraph::new(vec![
+            heading(&format!("Defaults - {}", app.defaults_scope_name())),
+            Line::from(Span::styled("Values pre-filled in the New VM wizard.", dim())),
+        ]),
+        rows[0],
+    );
+
+    let mut items: Vec<ListItem> = DEFAULT_KEYS
+        .iter()
+        .enumerate()
+        .map(|(index, (_, label))| {
+            let value = app.default_value(index);
+            let shown = if index == 4 {
+                if value.is_empty() {
+                    "No default password has been set".to_string()
+                } else {
+                    "****".to_string()
+                }
+            } else if index == 6 && value.is_empty() {
+                default_vm_dir().display().to_string()
+            } else if index == 7 && value.is_empty() {
+                DEFAULT_EXTRACT_COMMAND.to_string()
+            } else if index == 8 && value.is_empty() {
+                generate::default_iso_dir().display().to_string()
+            } else if value.is_empty() {
+                "(not set)".to_string()
+            } else {
+                value
+            };
+            ListItem::new(format!("{:<18} {}", label, shown))
+        })
+        .collect();
+    items.push(ListItem::new("Reset all to app defaults"));
+    items.push(ListItem::new("Back"));
+
+    let list = List::new(items)
+        .highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(theme::theme().accent)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("> ");
+    let mut state = ListState::default().with_selected(Some(app.defaults_index));
+    frame.render_stateful_widget(list, rows[1], &mut state);
+
+    let mut status: Vec<Line> = Vec::new();
+    if let Some(notice) = &app.notice {
+        status.push(Line::from(Span::styled(
+            format!("  {notice}"),
+            Style::default().fg(theme::theme().success),
+        )));
+    }
+    push_error(&mut status, app);
+    frame.render_widget(
+        Paragraph::new(status).wrap(Wrap { trim: false }),
+        rows[2],
+    );
+}
+
+fn draw_default_edit(frame: &mut Frame, app: &App, area: Rect) {
+    let label = DEFAULT_KEYS[app.defaults_index].1;
+    let value = if app.default_edit_masked {
+        "*".repeat(app.default_edit_input.chars().count())
+    } else {
+        app.default_edit_input.clone()
+    };
+
+    let mut lines = vec![
+        heading(&format!("Default: {label}")),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  > ", accent()),
+            Span::styled(
+                format!("{value}_"),
+                Style::default()
+                    .fg(theme::theme().input)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+    ];
+    if app.default_edit_masked {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "The password is stored masked in the list.",
+            dim(),
+        )));
+    }
+    push_error(&mut lines, app);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+/// "20 GiB disk, 4 GiB RAM - python python-pip" for a profile in the wizard.
+fn profile_summary(app: &App, id: Option<i64>) -> String {
+    let get = |key: &str| -> Option<String> {
+        let registry = app.registry.as_ref()?;
+        match id {
+            Some(id) => registry.profile_setting(id, key),
+            None => registry.setting(key),
+        }
+    };
+    let disk = get("default_disk").unwrap_or_else(|| INITIAL_DISK.to_string());
+    let ram = get("default_ram").unwrap_or_else(|| INITIAL_RAM.to_string());
+    let packages = get("default_packages").unwrap_or_default();
+    if packages.trim().is_empty() {
+        format!("{disk} GiB disk, {ram} GiB RAM")
+    } else {
+        format!("{disk} GiB disk, {ram} GiB RAM - {packages}")
+    }
+}
+
+fn draw_profile_select(frame: &mut Frame, app: &App, area: Rect) {
+    let rows = Layout::vertical([Constraint::Length(3), Constraint::Min(1)]).split(area);
+    frame.render_widget(
+        Paragraph::new(vec![
+            heading("Step 1/12 - Profile"),
+            Line::from(Span::styled(
+                "Pick the defaults this VM starts from; the wizard is pre-filled from it.",
+                dim(),
+            )),
+            Line::from(""),
+        ]),
+        rows[0],
+    );
+
+    let mut items = vec![ListItem::new(format!(
+        "{:<24} {}",
+        profiles::GENERIC_NAME,
+        profile_summary(app, None)
+    ))];
+    for profile in &app.profiles {
+        items.push(ListItem::new(format!(
+            "{:<24} {}",
+            profile.name,
+            profile_summary(app, Some(profile.id))
+        )));
+    }
+    let list = List::new(items)
+        .highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(theme::theme().accent)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("> ");
+    let mut state = ListState::default().with_selected(Some(app.profile_select_index));
+    frame.render_stateful_widget(list, rows[1], &mut state);
+}
+
+fn draw_profiles(frame: &mut Frame, app: &App, area: Rect) {
+    let rows = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(1),
+        Constraint::Length(if app.confirm_profile_remove.is_some() { 3 } else { 0 }),
+        Constraint::Length(2),
+    ])
+    .split(area);
+
+    frame.render_widget(
+        Paragraph::new(vec![
+            heading("Profiles"),
+            Line::from(Span::styled(
+                "Sets of defaults used when creating a new VM.",
+                dim(),
+            )),
+            Line::from(""),
+        ]),
+        rows[0],
+    );
+
+    let mut items = vec![ListItem::new(Line::from(vec![
+        Span::styled(profiles::GENERIC_NAME, bold()),
+        Span::styled("  (the plain defaults)", dim()),
+    ]))];
+    for profile in &app.profiles {
+        items.push(ListItem::new(profile.name.clone()));
+    }
+    items.push(ListItem::new(Line::from(Span::styled(
+        "+ New profile",
+        accent().add_modifier(Modifier::BOLD),
+    ))));
+    items.push(ListItem::new("Restore language presets"));
+    items.push(ListItem::new("Back"));
+
+    let list = List::new(items)
+        .block(
+            Block::default()
+                .borders(Borders::BOTTOM)
+                .border_style(dim()),
+        )
+        .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+        .highlight_symbol("> ");
+    let mut state = ListState::default().with_selected(Some(app.profile_index));
+    frame.render_stateful_widget(list, rows[1], &mut state);
+
+    if let Some(id) = app.confirm_profile_remove {
+        let name = app.profile_name(id).unwrap_or_default();
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from(Span::styled(
+                    format!("Remove the profile \"{name}\"? Its saved values are deleted."),
+                    Style::default().fg(theme::theme().input),
+                )),
+                Line::from(vec![
+                    Span::styled("[y]", accent().add_modifier(Modifier::BOLD)),
+                    Span::raw(" remove     "),
+                    Span::styled("[n]", accent().add_modifier(Modifier::BOLD)),
+                    Span::raw(" keep"),
+                ]),
+            ]),
+            rows[2],
+        );
+    }
+
+    let mut status: Vec<Line> = Vec::new();
+    if let Some(notice) = &app.notice {
+        status.push(Line::from(Span::styled(
+            format!("  {notice}"),
+            Style::default().fg(theme::theme().success),
+        )));
+    }
+    push_error(&mut status, app);
+    frame.render_widget(
+        Paragraph::new(status).wrap(Wrap { trim: false }),
+        rows[3],
+    );
+}
+
+fn draw_profile_name(frame: &mut Frame, app: &App, area: Rect) {
+    let mut lines = vec![
+        heading("New profile"),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  Name: ", bold()),
+            Span::styled(
+                format!("{}_", app.profile_name_input),
+                Style::default()
+                    .fg(theme::theme().input)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  Start from: ", bold()),
+            Span::styled(app.seed_label(), accent()),
+            Span::styled("   (Tab to change)", dim()),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "A duplicate name can be overwritten or saved as the next version (v2, v3...).",
+            dim(),
+        )),
+    ];
+    push_error(&mut lines, app);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn draw_profile_conflict(frame: &mut Frame, app: &App, area: Rect) {
+    let name = app
+        .profile_conflict
+        .as_ref()
+        .map(|conflict| conflict.name.clone())
+        .unwrap_or_default();
+    let version = app.conflict_version_name();
+
+    let lines = vec![
+        heading("Name already used"),
+        Line::from(""),
+        Line::from(Span::styled(
+            format!("A profile named \"{name}\" already exists."),
+            Style::default().fg(theme::theme().input),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("[o]", accent().add_modifier(Modifier::BOLD)),
+            Span::raw(" overwrite it with the values you picked     "),
+            Span::styled("[v]", accent().add_modifier(Modifier::BOLD)),
+            Span::raw(format!(" save as \"{version}\"")),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled("Esc: go back", dim())),
+    ];
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn draw_vm_menu(frame: &mut Frame, app: &App, area: Rect) {
+    let rows = Layout::vertical([Constraint::Length(3), Constraint::Min(1)]).split(area);
+
+    let location = app
+        .found_vm
+        .as_ref()
+        .map(|(path, size)| format!("{}   ({} GiB)", path.display(), size >> 30))
+        .unwrap_or_default();
+    frame.render_widget(
+        Paragraph::new(vec![heading("VM"), Line::from(""), Line::from(location)]),
+        rows[0],
+    );
+
+    let items = vec![
+        ListItem::new("Boot    - start the VM in this window"),
+        ListItem::new("Edit    - expand, USB, connectivity, memory, nickname"),
+        ListItem::new("Extract - copy a file or folder out of the VM"),
+        ListItem::new("Inject  - send files or folders into the VM"),
+        ListItem::new("Back"),
+    ];
+    let list = List::new(items)
+        .highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(theme::theme().accent)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("> ");
+    let mut state = ListState::default().with_selected(Some(app.menu_index));
+    frame.render_stateful_widget(list, rows[1], &mut state);
+}
+
+fn draw_completions(lines: &mut Vec<Line<'static>>, app: &App) {
+    if app.completions.is_empty() {
+        return;
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Completions (Up/Down to choose, Tab to accept):",
+        dim(),
+    )));
+    for (index, completion) in app.completions.iter().enumerate() {
+        let style = if index == app.completion_index {
+            Style::default()
+                .fg(Color::Black)
+                .bg(theme::theme().accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        lines.push(Line::from(Span::styled(format!("  {completion}"), style)));
+    }
+}
+
+fn draw_relink(frame: &mut Frame, app: &App, area: Rect) {
+    let mut lines = vec![
+        heading("Reconnect VM"),
+        Line::from(""),
+        Line::from("The image was moved - enter its new path:"),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  > ", accent()),
+            Span::styled(
+                format!("{}_", app.relink_input),
+                Style::default()
+                    .fg(theme::theme().input)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+    ];
+    push_error(&mut lines, app);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn draw_import(frame: &mut Frame, app: &App, area: Rect) {
+    let mut lines = vec![
+        heading("Import VM"),
+        Line::from(""),
+        Line::from("Path to a .qcow2 file (absolute, or relative to here):"),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  > ", accent()),
+            Span::styled(
+                format!("{}_", app.import_input),
+                Style::default()
+                    .fg(theme::theme().input)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+    ];
+    draw_completions(&mut lines, app);
+    push_error(&mut lines, app);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn draw_inject_paths(frame: &mut Frame, app: &App, area: Rect) {
+    let mut lines = vec![
+        heading("Inject files into the VM"),
+        Line::from(""),
+        Line::from("Files/folders to send (comma separated; folders may end with /):"),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  > ", accent()),
+            Span::styled(
+                format!("{}_", app.inject_input),
+                Style::default()
+                    .fg(theme::theme().input)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(""),
+    ];
+
+    draw_completions(&mut lines, app);
+
+    if !app.inject_items.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled("folder", Style::default().fg(theme::theme().accent)),
+            Span::raw("   "),
+            Span::styled("file", Style::default().fg(theme::theme().input)),
+            Span::styled("   <- colors below", dim()),
+        ]));
+        for item in &app.inject_items {
+            if !item.exists {
+                lines.push(Line::from(Span::styled(
+                    format!("  {} (not found)", item.path),
+                    Style::default().fg(theme::theme().error),
+                )));
+            } else {
+                let color = if item.is_dir {
+                    theme::theme().accent
+                } else {
+                    theme::theme().input
+                };
+                let kind = if item.is_dir { "/" } else { "" };
+                lines.push(Line::from(Span::styled(
+                    format!("  {}{kind}", item.path),
+                    Style::default().fg(color),
+                )));
+            }
+        }
+        lines.push(Line::from(""));
+        if app.inject_input == app.inject_checked_for {
+            lines.push(Line::from(Span::styled("Enter again to continue.", dim())));
+        }
+    }
+
+    push_error(&mut lines, app);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn draw_inject_dest(frame: &mut Frame, app: &App, area: Rect) {
+    let mut lines = vec![
+        heading("Inject files into the VM"),
+        Line::from(""),
+        Line::from("Destination folder inside the VM:"),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  > ", accent()),
+            Span::styled(
+                format!("{}_", app.inject_dest),
+                Style::default()
+                    .fg(theme::theme().input)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            format!(
+                "{} item(s) will be copied.",
+                app.inject_items.iter().filter(|item| item.exists).count()
+            ),
+            dim(),
+        )),
+    ];
+    push_error(&mut lines, app);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn draw_extract_path(frame: &mut Frame, app: &App, area: Rect) {
+    let mut lines = vec![heading("Extract files"), Line::from("")];
+
+    if !app.extractions.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "Previous extractions (Up/Down: select   Enter: reuse   d: delete):",
+            dim(),
+        )));
+        for (index, entry) in app.extractions.iter().enumerate() {
+            let selected = !app.extract_input_focus && index == app.extract_index;
+            let (mark, color) = if entry.success {
+                ("✓", theme::theme().success)
+            } else {
+                ("✗", theme::theme().error)
+            };
+            let row_style = if selected {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default()
+            };
+            lines.push(Line::from(vec![
+                Span::styled(if selected { "> " } else { "  " }, accent()),
+                Span::styled(mark, Style::default().fg(color).add_modifier(Modifier::BOLD)),
+                Span::styled(format!(" {}  ->  {}", entry.path, entry.dest), row_style),
+            ]));
+        }
+        lines.push(Line::from(""));
+    }
+
+    lines.extend([
+        Line::from("Path of the file or folder inside the VM (absolute):"),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(
+                if app.extract_input_focus { "  > " } else { "    " },
+                accent(),
+            ),
+            Span::styled(
+                format!(
+                    "{}{}",
+                    app.extract_path,
+                    if app.extract_input_focus { "_" } else { "" }
+                ),
+                Style::default()
+                    .fg(theme::theme().input)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("Command: ", dim()),
+            Span::styled(
+                app.extract_command.clone(),
+                Style::default().fg(theme::theme().accent),
+            ),
+        ]),
+    ]);
+
+    if !app.extract_tail.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled("Last attempt:", dim())));
+        for line in &app.extract_tail {
+            lines.push(Line::from(Span::styled(
+                format!("  {line}"),
+                Style::default().fg(theme::theme().error),
+            )));
+        }
+    }
+
+    lines.extend([
+        Line::from(""),
+        Line::from(Span::styled(
+            "Space needed on this computer: the size of the extracted data only",
+            dim(),
+        )),
+        Line::from(Span::styled(
+            "(no copy of the VM image is made - not 2x).",
+            dim(),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Enter: continue   Tab: switch history / path   d: delete a history row",
+            dim(),
+        )),
+    ]);
+    push_error(&mut lines, app);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn draw_extract_dest(frame: &mut Frame, app: &App, area: Rect) {
+    let mut lines = vec![
+        heading("Extract files"),
+        Line::from(""),
+        recap_line("From", &app.extract_path),
+        Line::from(""),
+        Line::from("Destination folder on this computer:"),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  > ", accent()),
+            Span::styled(
+                format!("{}_", app.extract_dest),
+                Style::default()
+                    .fg(theme::theme().input)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+    ];
+    draw_completions(&mut lines, app);
+    push_error(&mut lines, app);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn draw_extract_command(frame: &mut Frame, app: &App, area: Rect) {
+    let mut lines = vec![
+        heading("Extract command"),
+        Line::from(""),
+        Line::from("Runs as root in the appliance. Variables: $SRC, $OUT, $IMAGE_NAME, $EXTRACT_PATH"),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  > ", accent()),
+            Span::styled(
+                format!("{}_", app.extract_command_input),
+                Style::default()
+                    .fg(theme::theme().input)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Enter: save for this VM   Ctrl-G: save for all VMs   Ctrl-D: reset   Esc: cancel",
+            dim(),
+        )),
+        Line::from(Span::styled(
+            format!("Built-in default: {DEFAULT_EXTRACT_COMMAND}"),
+            dim(),
+        )),
+    ];
+    push_error(&mut lines, app);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn draw_ram(frame: &mut Frame, app: &App, area: Rect) {
+    let mut lines = vec![
+        heading("Step 3/12 - RAM"),
+        Line::from(""),
+        Line::from("How much RAM should the VM get?"),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  > ", accent()),
+            Span::styled(
+                format!("{}_", app.memory_input),
+                Style::default()
+                    .fg(theme::theme().input)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  GiB", dim()),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "1-128 GiB. Keep it below the RAM of this computer.",
+            dim(),
+        )),
+    ];
+    push_error(&mut lines, app);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn draw_edit_memory(frame: &mut Frame, app: &App, area: Rect) {
+    let mut lines = vec![
+        heading("Edit memory"),
+        Line::from(""),
+        Line::from("RAM for the VM in GiB (1-128):"),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  > ", accent()),
+            Span::styled(
+                format!("{}_", app.memory_input),
+                Style::default()
+                    .fg(theme::theme().input)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  GiB", dim()),
+        ]),
+    ];
+    push_error(&mut lines, app);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn draw_disk_size(frame: &mut Frame, app: &App, area: Rect) {
+    let mut lines = vec![
+        heading("Step 2/12 - Disk size"),
+        Line::from(""),
+        Line::from("How large should the VM disk be?"),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  > ", accent()),
+            Span::styled(
+                format!("{}_", app.disk_input),
+                Style::default()
+                    .fg(theme::theme().input)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  GiB", dim()),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "At least 6 GiB. The OS, Rust toolchain and opencode use ~5 GiB.",
+            dim(),
+        )),
+    ];
+    push_error(&mut lines, app);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn draw_net_list(frame: &mut Frame, app: &App, area: Rect, title: &str) {
+    let items: Vec<ListItem> = NetMode::ALL
+        .iter()
+        .map(|mode| ListItem::new(mode.label()))
+        .collect();
+    let list = List::new(items)
+        .block(
+            Block::default()
+                .title(heading(title))
+                .borders(Borders::BOTTOM)
+                .border_style(dim()),
+        )
+        .highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(theme::theme().accent)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("> ");
+    let mut state = ListState::default().with_selected(Some(app.net_index));
+    frame.render_stateful_widget(list, area, &mut state);
+}
+
+fn draw_network(frame: &mut Frame, app: &App, area: Rect) {
+    let rows = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).split(area);
+    frame.render_widget(
+        Paragraph::new(vec![heading("Step 4/12 - Network access"), Line::from("")]),
+        rows[0],
+    );
+    draw_net_list(frame, app, rows[1], "Network access");
+}
+
+fn draw_edit_net(frame: &mut Frame, app: &App, area: Rect) {
+    let rows = Layout::vertical([Constraint::Length(3), Constraint::Min(1)]).split(area);
+    frame.render_widget(
+        Paragraph::new(vec![
+            heading("Edit connectivity"),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("Currently selected: ", dim()),
+                Span::raw(app.net_mode().label()),
+            ]),
+        ]),
+        rows[0],
+    );
+    draw_net_list(frame, app, rows[1], "New connectivity");
+}
+
+fn draw_edit_menu(frame: &mut Frame, app: &App, area: Rect) {
+    let rows = Layout::vertical([Constraint::Length(3), Constraint::Min(1)]).split(area);
+    frame.render_widget(
+        Paragraph::new(vec![
+            heading("Edit VM"),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("Launch script: ", dim()),
+                Span::raw(app.script_name.clone()),
+            ]),
+        ]),
+        rows[0],
+    );
+    let items = vec![
+        ListItem::new("Expand            - add space to the disk"),
+        ListItem::new("Edit USBs         - pass USB devices through or remove them"),
+        ListItem::new("Edit connectivity - change internet/LAN access"),
+        ListItem::new("Edit memory       - change the RAM of the VM"),
+        ListItem::new("Edit nickname     - rename the VM in the lists"),
+        ListItem::new("Connect a launch script - use an existing boot script"),
+        ListItem::new("Edit extract command - how files are copied out"),
+        ListItem::new("Back"),
+    ];
+    let list = List::new(items)
+        .highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(theme::theme().accent)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("> ");
+    let mut state = ListState::default().with_selected(Some(app.edit_index));
+    frame.render_stateful_widget(list, rows[1], &mut state);
+}
+
+fn draw_usb_ask(frame: &mut Frame, app: &App, area: Rect) {
+    let mut lines = vec![
+        heading("Step 5/12 - USB devices"),
+        Line::from(""),
+        Line::from("Do you need access to specific USB devices?"),
+        Line::from(""),
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled("[y]", accent().add_modifier(Modifier::BOLD)),
+            Span::raw(" yes     "),
+            Span::styled("[n]", accent().add_modifier(Modifier::BOLD)),
+            Span::raw(" no"),
+        ]),
+    ];
+    push_error(&mut lines, app);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn draw_usb_list(frame: &mut Frame, app: &App, area: Rect, title: &str) {
+    if app.usb_devices.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No USB devices detected on this host."),
+            area,
+        );
+        return;
+    }
+
+    let items: Vec<ListItem> = app
+        .usb_devices
+        .iter()
+        .enumerate()
+        .map(|(i, device)| {
+            let mark = if app.usb_selected[i] { "[x]" } else { "[ ]" };
+            ListItem::new(format!("{mark} {}", device.display()))
+        })
+        .collect();
+
+    let list = List::new(items)
+        .block(
+            Block::default()
+                .title(heading(title))
+                .borders(Borders::BOTTOM)
+                .border_style(dim()),
+        )
+        .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+        .highlight_symbol("> ");
+    let mut state = ListState::default().with_selected(Some(app.usb_cursor));
+    frame.render_stateful_widget(list, area, &mut state);
+}
+
+fn draw_usb_select(frame: &mut Frame, app: &App, area: Rect) {
+    draw_usb_list(frame, app, area, "Select USB devices");
+}
+
+fn draw_edit_usb(frame: &mut Frame, app: &App, area: Rect) {
+    draw_usb_list(
+        frame,
+        app,
+        area,
+        "Edit USB devices - checked ones are passed through",
+    );
+}
+
+fn input_spans(
+    input: &TextInput,
+    masked: bool,
+    max: usize,
+    base: Style,
+    sel_style: Style,
+) -> Vec<Span<'static>> {
+    let chars: Vec<char> = input.value.chars().collect();
+    let display: Vec<char> = if masked {
+        vec!['*'; chars.len()]
+    } else {
+        chars
+    };
+    let len = display.len().min(max);
+
+    // visual selection, or the cursor char in normal mode
+    let highlight = input
+        .selection()
+        .or_else(|| {
+            if input.mode == Mode::Normal && len > 0 {
+                let cursor = input.cursor.min(len - 1);
+                Some((cursor, cursor + 1))
+            } else {
+                None
+            }
+        });
+
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut i = 0;
+    while i < len {
+        let selected = highlight.map(|(a, b)| i >= a && i < b).unwrap_or(false);
+        let mut run = String::new();
+        while i < len {
+            let sel = highlight.map(|(a, b)| i >= a && i < b).unwrap_or(false);
+            if sel != selected {
+                break;
+            }
+            run.push(display[i]);
+            i += 1;
+        }
+        spans.push(Span::styled(run, if selected { sel_style } else { base }));
+    }
+
+    if input.mode == Mode::Insert && len < max {
+        spans.push(Span::styled("_", base));
+        i = len + 1;
+    }
+    if i < max {
+        spans.push(Span::styled(" ".repeat(max - i), base));
+    }
+    spans
+}
+
+fn draw_account(frame: &mut Frame, app: &mut App, area: Rect) {
+    const LABEL_W: usize = 16;
+    const VALUE_W: usize = 20;
+
+    let rows = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Length(4),
+        Constraint::Length(1),
+        Constraint::Min(1),
+    ])
+    .split(area);
+
+    frame.render_widget(
+        Paragraph::new(vec![heading("Step 6/12 - Account"), Line::from("")]),
+        rows[0],
+    );
+
+    for index in 0..4 {
+        let y = rows[1].y + index as u16;
+        if y >= rows[1].bottom() {
+            break;
+        }
+        let row = Rect::new(rows[1].x, y, rows[1].width, 1);
+        let focused = app.account_field == index;
+        let pointer = if focused { "> " } else { "  " };
+        let label = format!("{:<LABEL_W$}", ACCOUNT_FIELDS[index]);
+        let base = Style::default().fg(theme::theme().input);
+        let sel = Style::default().fg(Color::Black).bg(theme::theme().input);
+        let mut spans = vec![
+            Span::styled(pointer, if focused { accent() } else { dim() }),
+            Span::styled(label, if focused { bold() } else { dim() }),
+        ];
+        match index {
+            0 => spans.extend(input_spans(&app.username, false, VALUE_W, base, sel)),
+            1 => spans.extend(input_spans(
+                &app.password,
+                !app.show_password,
+                VALUE_W,
+                base,
+                sel,
+            )),
+            2 => spans.extend(input_spans(
+                &app.root_password,
+                !app.show_root_password,
+                VALUE_W,
+                base,
+                sel,
+            )),
+            _ => spans.push(Span::styled(
+                format!("{:<VALUE_W$}", if app.autologin { "yes" } else { "no" }),
+                base,
+            )),
+        }
+        if index == 1 || index == 2 {
+            let shown =
+                (index == 1 && app.show_password) || (index == 2 && app.show_root_password);
+            let eye_x = row.x + 2 + LABEL_W as u16 + VALUE_W as u16 + 1;
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled(
+                "[👁]",
+                Style::default().fg(if shown { theme::theme().success } else { theme::theme().muted }),
+            ));
+            app.eye_hits[index - 1] = Some(Rect::new(eye_x, y, 4, 1));
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), row);
+    }
+
+    let mode = format!("-- {} --", app.current_mode().label());
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            mode,
+            accent().add_modifier(Modifier::BOLD),
+        )),
+        rows[2],
+    );
+
+    let mut error_lines = Vec::new();
+    push_error(&mut error_lines, app);
+    frame.render_widget(
+        Paragraph::new(error_lines).wrap(Wrap { trim: false }),
+        rows[3],
+    );
+}
+
+fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
+    let label = dim();
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "CONFIGURATION",
+            accent().add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+    ];
+
+    let size = match app.disk_gib {
+        Some(gib) => format!("{gib} GiB"),
+        None => format!("{}...", app.disk_input),
+    };
+    lines.push(Line::from(vec![
+        Span::styled("VM size:    ", label),
+        Span::raw(size),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("RAM:        ", label),
+        Span::raw(format!("{} GiB", app.memory_gib.unwrap_or(4))),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("Network:    ", label),
+        Span::raw(app.net_mode().short()),
+    ]));
+    let usb = if !app.want_usb {
+        "none".to_string()
+    } else {
+        match app.selected_usb_count() {
+            0 => "none selected".to_string(),
+            n => format!("{n} device(s)"),
+        }
+    };
+    lines.push(Line::from(vec![
+        Span::styled("USB:        ", label),
+        Span::raw(usb),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("User:       ", label),
+        Span::raw(app.username.value.clone()),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("Auto login: ", label),
+        Span::raw(if app.autologin { "yes" } else { "no" }),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("GUI tools:  ", label),
+        Span::raw(if app.gui { "yes" } else { "no" }),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("Editor:     ", label),
+        Span::raw(Editor::ALL[app.editor_index].label()),
+    ]));
+    let tool = app
+        .tools
+        .get(app.tool_index)
+        .map(|tool| tool.label)
+        .unwrap_or("opencode");
+    lines.push(Line::from(vec![
+        Span::styled("AI tool:    ", label),
+        Span::raw(tool),
+    ]));
+    let pkg = if app.packages.is_empty() {
+        "none".to_string()
+    } else {
+        app.packages.len().to_string()
+    };
+    lines.push(Line::from(vec![
+        Span::styled("Packages:   ", label),
+        Span::raw(pkg),
+    ]));
+    let script = if app.script_name.is_empty() {
+        app.default_script.clone()
+    } else {
+        app.script_name.clone()
+    };
+    lines.push(Line::from(vec![
+        Span::styled("Script:     ", label),
+        Span::raw(script),
+    ]));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled("NETWORK OPTIONS", label)));
+    for mode in NetMode::ALL {
+        let marker = if mode == app.net_mode() { "> " } else { "  " };
+        lines.push(Line::from(format!("{marker}{}", mode.short())));
+    }
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(dim())
+        .title(" Summary ");
+    frame.render_widget(
+        Paragraph::new(lines).block(block).wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn recap_line(key: &str, value: &str) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("{:<16}", key), dim()),
+        Span::raw(value.to_string()),
+    ])
+}
+
+fn package_line(package: &PackageCheck) -> Line<'static> {
+    let (label, color) = match package.source {
+        Source::Official => ("official repo", theme::theme().success),
+        Source::Aur => ("AUR (yay will be installed)", theme::theme().input),
+        Source::NotFound => ("not found - will be skipped", theme::theme().error),
+        Source::Unknown => ("installed inside the VM", theme::theme().muted),
+    };
+    Line::from(vec![
+        Span::styled(
+            format!("  {:<24}", package.name),
+            Style::default().fg(color),
+        ),
+        Span::styled(label, Style::default().fg(color)),
+    ])
+}
+
+fn draw_gui_ask(frame: &mut Frame, app: &App, area: Rect) {
+    let mut lines = vec![
+        heading("Step 7/12 - GUI application"),
+        Line::from(""),
+        Line::from("Do you plan on making a GUI application?"),
+        Line::from(""),
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled("[y]", accent().add_modifier(Modifier::BOLD)),
+            Span::raw(" yes     "),
+            Span::styled("[n]", accent().add_modifier(Modifier::BOLD)),
+            Span::raw(" no"),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "If yes, Weston Headless is recommended for headless testing with screenshots:",
+            dim(),
+        )),
+        Line::from(Span::styled(
+            "  weston --backend=headless-backend.so     (installs weston + mesa)",
+            dim(),
+        )),
+    ];
+    push_error(&mut lines, app);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn draw_editor_ask(frame: &mut Frame, app: &App, area: Rect) {
+    let rows = Layout::vertical([Constraint::Length(3), Constraint::Min(1)]).split(area);
+    frame.render_widget(
+        Paragraph::new(vec![
+            heading("Step 8/12 - Editor"),
+            Line::from(""),
+            Line::from("Which editor should the VM get?"),
+        ]),
+        rows[0],
+    );
+    let items: Vec<ListItem> = Editor::ALL
+        .iter()
+        .map(|editor| ListItem::new(editor.label()))
+        .collect();
+    let list = List::new(items)
+        .highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(theme::theme().accent)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("> ");
+    let mut state = ListState::default().with_selected(Some(app.editor_index));
+    frame.render_stateful_widget(list, rows[1], &mut state);
+}
+
+fn draw_tool_select(frame: &mut Frame, app: &App, area: Rect) {
+    let rows = Layout::vertical([Constraint::Length(3), Constraint::Min(1)]).split(area);
+    frame.render_widget(
+        Paragraph::new(vec![
+            heading("Step 9/12 - AI coding tool"),
+            Line::from(""),
+            Line::from(Span::styled(
+                "Only tools available in pacman or the AUR are listed.",
+                dim(),
+            )),
+        ]),
+        rows[0],
+    );
+
+    let items: Vec<ListItem> = app
+        .tools
+        .iter()
+        .map(|tool| {
+            let source = match tool.source {
+                Source::Official => "repo",
+                Source::Aur => "AUR",
+                _ => "?",
+            };
+            ListItem::new(format!("{:<24} {} ({source})", tool.label, tool.package))
+        })
+        .collect();
+    let list = List::new(items)
+        .highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(theme::theme().accent)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("> ");
+    let mut state = ListState::default().with_selected(Some(app.tool_index));
+    frame.render_stateful_widget(list, rows[1], &mut state);
+}
+
+fn draw_packages(frame: &mut Frame, app: &App, area: Rect) {
+    let lines = vec![
+        heading("Step 10/12 - Packages"),
+        Line::from(""),
+        Line::from("Extra packages to install (comma separated, optional):"),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  > ", accent()),
+            Span::styled(
+                format!("{}_", app.packages_input),
+                Style::default()
+                    .fg(theme::theme().input)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "They are installed inside the VM: pacman first, then the AUR.",
+            dim(),
+        )),
+        Line::from(Span::styled("Enter: continue (empty = skip)", dim())),
+    ];
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn draw_filename(frame: &mut Frame, app: &App, area: Rect) {
+    let mut lines = vec![
+        heading("Step 11/12 - Launch script"),
+        Line::from(""),
+        Line::from("Name of the script that will boot the VM:"),
+        Line::from(""),
+    ];
+
+    if app.script_name.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled("  > ", accent()),
+            Span::styled(app.default_script.clone(), dim()),
+            Span::styled("_", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled("  (default)", dim()),
+        ]));
+    } else {
+        lines.push(Line::from(vec![
+            Span::styled("  > ", accent()),
+            Span::styled(
+                format!("{}_", app.script_name),
+                Style::default()
+                    .fg(theme::theme().input)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Type to replace the default, Enter to accept.",
+        dim(),
+    )));
+    push_error(&mut lines, app);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn draw_nickname(frame: &mut Frame, app: &App, area: Rect) {
+    let mut lines = vec![
+        heading("Step 12/12 - Nickname"),
+        Line::from(""),
+        Line::from("Nickname shown in the VM lists:"),
+        Line::from(""),
+    ];
+    if app.nickname_input.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled("  > ", accent()),
+            Span::styled(
+                app.script_name.trim_end_matches(".sh").to_string(),
+                dim(),
+            ),
+            Span::styled("_", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled("  (default: launch script name)", dim()),
+        ]));
+    } else {
+        lines.push(Line::from(vec![
+            Span::styled("  > ", accent()),
+            Span::styled(
+                format!("{}_", app.nickname_input),
+                Style::default()
+                    .fg(theme::theme().input)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    }
+    push_error(&mut lines, app);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn draw_edit_nickname(frame: &mut Frame, app: &App, area: Rect) {
+    let mut lines = vec![
+        heading("Edit nickname"),
+        Line::from(""),
+        Line::from("Nickname shown in the VM lists:"),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  > ", accent()),
+            Span::styled(
+                format!("{}_", app.nickname_input),
+                Style::default()
+                    .fg(theme::theme().input)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+    ];
+    push_error(&mut lines, app);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn draw_connect_script(frame: &mut Frame, app: &App, area: Rect) {
+    let rows = Layout::vertical([Constraint::Length(3), Constraint::Min(1)]).split(area);
+    frame.render_widget(
+        Paragraph::new(vec![
+            heading("Connect a launch script"),
+            Line::from(""),
+            Line::from(Span::styled(
+                "Boot scripts found in the VM folder:",
+                dim(),
+            )),
+        ]),
+        rows[0],
+    );
+
+    if app.scripts.is_empty() {
+        frame.render_widget(
+            Paragraph::new(
+                "No boot script found here - create one first (e.g. via Edit -> Edit memory).",
+            )
+            .wrap(Wrap { trim: false }),
+            rows[1],
+        );
+        return;
+    }
+
+    let items: Vec<ListItem> = app
+        .scripts
+        .iter()
+        .map(|name| ListItem::new(name.clone()))
+        .collect();
+    let list = List::new(items)
+        .highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(theme::theme().accent)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("> ");
+    let mut state = ListState::default().with_selected(Some(app.script_cursor));
+    frame.render_stateful_widget(list, rows[1], &mut state);
+}
+
+fn draw_confirm(frame: &mut Frame, app: &App, area: Rect) {
+    let mut lines = vec![
+        heading("Ready to build"),
+        Line::from(""),
+        recap_line(
+            "Disk",
+            &format!("{} GiB  ({})", app.disk_gib.unwrap_or(10), generate::DISK),
+        ),
+        recap_line("RAM", &format!("{} GiB", app.memory_gib.unwrap_or(4))),
+        recap_line("Network", app.net_mode().label()),
+    ];
+
+    let selected = app.selected_usbs();
+    if selected.is_empty() {
+        lines.push(recap_line("USB", "none"));
+    } else {
+        for (i, device) in selected.iter().enumerate() {
+            lines.push(recap_line(if i == 0 { "USB" } else { "" }, &device.display()));
+        }
+    }
+
+    lines.push(recap_line("User", &app.username.value));
+    lines.push(recap_line("User password", &mask(&app.password.value, false)));
+    lines.push(recap_line(
+        "Root password",
+        &mask(&app.root_password.value, false),
+    ));
+    lines.push(recap_line(
+        "Auto login",
+        if app.autologin { "yes" } else { "no" },
+    ));
+    lines.push(recap_line(
+        "GUI tools",
+        if app.gui { "yes (weston headless)" } else { "no" },
+    ));
+    lines.push(recap_line("Editor", Editor::ALL[app.editor_index].label()));
+    let tool = app
+        .tools
+        .get(app.tool_index)
+        .map(|tool| tool.label)
+        .unwrap_or("opencode");
+    lines.push(recap_line("AI tool", tool));
+    let nickname = if app.nickname_input.trim().is_empty() {
+        app.script_name.trim_end_matches(".sh").to_string()
+    } else {
+        app.nickname_input.clone()
+    };
+    lines.push(recap_line("Nickname", &nickname));
+    lines.push(recap_line("Launch script", &app.script_name));
+    lines.push(Line::from(""));
+    if app.packages.is_empty() {
+        lines.push(recap_line("Packages", "none"));
+    } else {
+        lines.push(Line::from(Span::styled(format!("{:<16}", "Packages"), dim())));
+        for package in &app.packages {
+            lines.push(package_line(package));
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled("Enter", accent().add_modifier(Modifier::BOLD)),
+        Span::raw(" = create the VM now    "),
+        Span::styled("s", accent().add_modifier(Modifier::BOLD)),
+        Span::raw(" = only save the scripts"),
+    ]));
+    push_error(&mut lines, app);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn draw_installing(frame: &mut Frame, app: &App, area: Rect) {
+    let current = app.install.as_ref().map(|state| state.current).unwrap_or(0);
+    let stages: &[&str] = app
+        .install
+        .as_ref()
+        .map(|state| state.job.stages())
+        .unwrap_or_else(|| Job::Install.stages());
+    let log: &[String] = app
+        .install
+        .as_ref()
+        .map(|state| state.log.as_slice())
+        .unwrap_or_default();
+
+    let rows = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Length(stages.len() as u16 + 2),
+        Constraint::Min(5),
+    ])
+    .split(area);
+
+    let ratio = (current as f64 / (stages.len() - 1) as f64).min(1.0);
+    let spinning = app
+        .install
+        .as_ref()
+        .map(|state| state.result.is_none())
+        .unwrap_or(true);
+    let spinner = if spinning {
+        const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        Some(FRAMES[(millis / 100) as usize % FRAMES.len()])
+    } else {
+        None
+    };
+
+    let gauge = Gauge::default()
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(accent())
+                .title(" Progress "),
+        )
+        .gauge_style(
+            Style::default()
+                .fg(theme::theme().accent)
+                .bg(Color::Black)
+                .add_modifier(Modifier::BOLD),
+        )
+        .ratio(ratio)
+        .label(match spinner {
+            Some(frame) => format!("{:.0}%  {frame}", ratio * 100.0),
+            None => format!("{:.0}%", ratio * 100.0),
+        });
+    frame.render_widget(gauge, rows[0]);
+
+    let mut stage_lines = Vec::new();
+    for (i, name) in stages.iter().enumerate() {
+        let (mark, style) = if i < current {
+            ("[x]", Style::default().fg(theme::theme().success))
+        } else if i == current {
+            (
+                ">>>",
+                Style::default()
+                    .fg(theme::theme().input)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            ("[ ]", dim())
+        };
+        stage_lines.push(Line::from(vec![
+            Span::raw(format!(" {mark} ")),
+            Span::styled(*name, style),
+        ]));
+    }
+    frame.render_widget(
+        Paragraph::new(stage_lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(dim())
+                .title(" Install steps "),
+        ),
+        rows[1],
+    );
+
+    let inner_height = rows[2].height.saturating_sub(2) as usize;
+    let start = log.len().saturating_sub(inner_height);
+    let log_lines: Vec<Line> = log[start..]
+        .iter()
+        .map(|line| Line::from(Span::styled(line.clone(), dim())))
+        .collect();
+    frame.render_widget(
+        Paragraph::new(log_lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(dim())
+                .title(" Log "),
+        ),
+        rows[2],
+    );
+}
+
+fn draw_done(frame: &mut Frame, app: &App, area: Rect) {
+    let result = app
+        .install
+        .as_ref()
+        .and_then(|state| state.result.as_ref());
+    let job = app.install.as_ref().map(|state| state.job).unwrap_or(Job::Install);
+    let mut lines = Vec::new();
+
+    match result {
+        Some(Ok(())) => {
+            lines.push(Line::from(Span::styled(
+                job.success_title(),
+                Style::default()
+                    .fg(theme::theme().success)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            if job == Job::Install {
+                lines.push(Line::from(""));
+                lines.push(Line::from(vec![
+                    Span::styled("Boot it with: ", dim()),
+                    Span::styled("./run-vm.sh", accent().add_modifier(Modifier::BOLD)),
+                ]));
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    "Login",
+                    accent().add_modifier(Modifier::BOLD),
+                )));
+                lines.push(recap_line("User", &app.username.value));
+                lines.push(recap_line("User password", &app.password.value));
+                lines.push(recap_line("Root password", &app.root_password.value));
+                lines.push(recap_line(
+                    "Auto login",
+                    if app.autologin { "yes" } else { "no" },
+                ));
+            } else if job == Job::Extract {
+                lines.push(Line::from(""));
+                lines.push(recap_line("From", &app.extract_path));
+                lines.push(recap_line("To", &app.extract_dest));
+            } else if job == Job::Inject {
+                lines.push(Line::from(""));
+                lines.push(recap_line("To", &app.inject_dest));
+            } else if job == Job::EditNet {
+                lines.push(Line::from(""));
+                lines.push(recap_line("Network", app.net_mode().label()));
+            } else if job == Job::UpdateIso {
+                lines.push(Line::from(""));
+                lines.push(recap_line(
+                    "ISO",
+                    &app.iso_dir.join(generate::ISO_NAME).display().to_string(),
+                ));
+            } else if let Some((path, size)) = &app.found_vm {
+                lines.push(Line::from(""));
+                lines.push(recap_line(
+                    "Disk",
+                    &format!("{} ({} GiB)", path.display(), size >> 30),
+                ));
+            }
+        }
+        Some(Err(err)) => {
+            let title = match job {
+                Job::Install => "VM creation failed",
+                Job::Expand => "Expand failed",
+                Job::EditNet => "Connectivity update failed",
+                Job::Extract => "Extract failed",
+                Job::Inject => "Inject failed",
+                Job::UpdateIso => "ISO update failed",
+            };
+            lines.push(Line::from(Span::styled(
+                title,
+                Style::default().fg(theme::theme().error).add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(err.clone()));
+            if job == Job::Extract {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "Could not extract at {}. Ask AI to extract it - this application cannot do it at this point.",
+                        app.extract_path
+                    ),
+                    Style::default().fg(theme::theme().input),
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled("Last log lines:", dim())));
+            if let Some(state) = &app.install {
+                for line in state.log.iter().rev().take(8).rev() {
+                    lines.push(Line::from(Span::styled(line.clone(), dim())));
+                }
+            }
+        }
+        None => {
+            let text = app
+                .notice
+                .clone()
+                .unwrap_or_else(|| "Scripts generated.".to_string());
+            lines.push(Line::from(Span::styled(
+                text,
+                Style::default()
+                    .fg(theme::theme().success)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+    }
+
+    lines.push(Line::from(""));
+    if let Some(notice) = &app.notice {
+        lines.push(Line::from(Span::styled(
+            notice.clone(),
+            Style::default().fg(theme::theme().success),
+        )));
+        lines.push(Line::from(""));
+    }
+    if let Some(old) = &app.iso_removal_prompt {
+        lines.push(Line::from(Span::styled(
+            format!("Remove the old ISO {}?", old.display()),
+            Style::default()
+                .fg(theme::theme().input)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(vec![
+            Span::styled("[y]", accent().add_modifier(Modifier::BOLD)),
+            Span::raw(" delete it     "),
+            Span::styled("[n]", accent().add_modifier(Modifier::BOLD)),
+            Span::raw(" keep it (it will not be used again)"),
+        ]));
+        lines.push(Line::from(""));
+    }
+    if let Some(files) = &app.generated {
+        for file in files {
+            lines.push(Line::from(format!("  {}", file.display())));
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Esc: exit   any other key: back to the menu",
+        dim(),
+    )));
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        app::{App, InstallState, Job, Step},
+        usb::UsbDevice,
+    };
+    use ratatui::{backend::TestBackend, Terminal};
+    use std::sync::mpsc;
+
+    fn app_at(step: Step) -> App {
+        let mut app = App::new(vec![UsbDevice {
+            vendor: "045e".into(),
+            product: "02c4".into(),
+            name: "Kinect".into(),
+            bus: "4".into(),
+            port: "6".into(),
+            speed: "5000".into(),
+        }]);
+        app.step = step;
+        app.disk_gib = Some(10);
+        app
+    }
+
+    fn render(app: &mut App) -> String {
+        let backend = TestBackend::new(100, 32);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let area = buffer.area;
+        let mut text = String::new();
+        for y in 0..area.height {
+            for x in 0..area.width {
+                if let Some(cell) = buffer.cell((x, y)) {
+                    text.push_str(cell.symbol());
+                }
+            }
+            text.push('\n');
+        }
+        text
+    }
+
+    #[test]
+    fn wizard_steps_render() {
+        for step in [
+            Step::DiskSize,
+            Step::RamSize,
+            Step::Network,
+            Step::UsbAsk,
+            Step::UsbSelect,
+            Step::Account,
+            Step::GuiAsk,
+            Step::EditorAsk,
+            Step::ToolSelect,
+            Step::Packages,
+            Step::FileName,
+            Step::Confirm,
+            Step::EditMenu,
+            Step::EditUsb,
+            Step::EditNet,
+            Step::EditMemory,
+            Step::ImportPath,
+            Step::RelinkPath,
+            Step::ExtractPath,
+            Step::ExtractDest,
+            Step::ExtractCommand,
+            Step::InjectPaths,
+            Step::InjectDest,
+            Step::Nickname,
+            Step::EditNickname,
+        ] {
+            let mut app = app_at(step);
+            let text = render(&mut app);
+            assert!(text.contains("██"), "{step:?} missing logo");
+            assert!(text.contains("CONFIGURATION"), "{step:?} missing sidebar");
+        }
+    }
+
+    #[test]
+    fn progress_screen_renders() {
+        let mut app = app_at(Step::Installing);
+        let (_tx, rx) = mpsc::channel();
+        app.install = Some(InstallState {
+            job: Job::Install,
+            current: 4,
+            log: vec!["### [guest] pacstrap".into()],
+            rx,
+            result: None,
+        });
+        let text = render(&mut app);
+        assert!(text.contains("Progress"));
+        assert!(text.contains("Installing the base system"));
+        assert!(text.contains("### [guest] pacstrap"));
+    }
+
+    #[test]
+    fn done_screen_shows_credentials() {
+        let mut app = app_at(Step::Done);
+        app.username = crate::input::TextInput::new("sibox");
+        app.password = crate::input::TextInput::new("hunter2");
+        let (_tx, rx) = mpsc::channel();
+        app.install = Some(InstallState {
+            job: Job::Install,
+            current: 8,
+            log: vec![],
+            rx,
+            result: Some(Ok(())),
+        });
+        let text = render(&mut app);
+        assert!(text.contains("VM created successfully"));
+        assert!(text.contains("sibox"));
+    }
+
+    #[test]
+    fn start_and_expand_render() {
+        let mut app = app_at(Step::Start);
+        let text = render(&mut app);
+        assert!(text.contains("New"));
+        assert!(text.contains("List"));
+        assert!(text.contains("Settings"));
+
+        let mut app = app_at(Step::EditMenu);
+        let text = render(&mut app);
+        assert!(text.contains("Expand"));
+        assert!(text.contains("Edit USBs"));
+        assert!(text.contains("Edit connectivity"));
+
+        let mut app = app_at(Step::ExpandSize);
+        app.found_vm = Some((std::path::PathBuf::from("vm.qcow2"), 7 << 30));
+        app.expand_input = "20".into();
+        let text = render(&mut app);
+        assert!(text.contains("Current size"));
+        assert!(text.contains("7 GiB"));
+        assert!(text.contains("20_"));
+    }
+
+    #[test]
+    fn menu_steps_render() {
+        for step in [Step::List, Step::Settings, Step::Updates, Step::VmMenu, Step::Defaults, Step::DefaultEdit, Step::ConnectScript, Step::Themes, Step::Profiles, Step::ProfileSelect, Step::ProfileName, Step::ProfileConflict] {
+            let mut app = app_at(step);
+            app.vms.clear();
+            let text = render(&mut app);
+            assert!(text.contains("██"), "{step:?} missing logo");
+        }
+    }
+
+    #[test]
+    fn profile_screens_render() {
+        let mut app = app_at(Step::Profiles);
+        app.profiles = vec![crate::registry::ProfileRecord {
+            id: 1,
+            name: "Rust (min)".into(),
+        }];
+        let text = render(&mut app);
+        assert!(text.contains("Generic Default"));
+        assert!(text.contains("Rust (min)"));
+        assert!(text.contains("New profile"));
+        assert!(text.contains("Restore language presets"));
+
+        let mut app = app_at(Step::ProfileName);
+        app.profile_name_input = "my-rust".into();
+        let text = render(&mut app);
+        assert!(text.contains("my-rust"));
+        assert!(text.contains("Start from"));
+
+        let mut app = app_at(Step::ProfileConflict);
+        app.profiles = vec![crate::registry::ProfileRecord {
+            id: 1,
+            name: "Rust".into(),
+        }];
+        app.profile_conflict = Some(crate::app::ProfileConflict {
+            name: "Rust".into(),
+            existing: 1,
+            seed: crate::app::ProfileSeed::Generic,
+        });
+        let text = render(&mut app);
+        assert!(text.contains("already exists"));
+        assert!(text.contains("Rust v2"));
+    }
+
+    #[test]
+    fn updates_screen_shows_both_checks() {
+        let mut app = app_at(Step::Updates);
+        app.iso_dir = std::path::PathBuf::from("/tmp/isos");
+        app.iso_local_date = Some("2026.11.01".into());
+        app.iso_latest_date = Some("2026.12.01".into());
+        app.pacman_updates = vec!["git".into(), "curl".into()];
+        let text = render(&mut app);
+        assert!(text.contains("System packages"));
+        assert!(text.contains("2 package(s) can be updated"));
+        assert!(text.contains("git"));
+        assert!(text.contains("Arch ISO"));
+        assert!(text.contains("/tmp/isos"));
+        assert!(text.contains("new ISO 2026.12.01 available"));
+    }
+
+    #[test]
+    fn done_screen_asks_about_the_old_iso() {
+        let mut app = app_at(Step::Done);
+        let (_tx, rx) = mpsc::channel();
+        app.install = Some(InstallState {
+            job: Job::Expand,
+            current: 5,
+            log: vec![],
+            rx,
+            result: Some(Ok(())),
+        });
+        app.iso_removal_prompt = Some(std::path::PathBuf::from(
+            "/tmp/archlinux-x86_64.iso.old-2026.12.22",
+        ));
+        let text = render(&mut app);
+        assert!(text.contains("Remove the old ISO"));
+        assert!(text.contains("[y]"));
+        assert!(text.contains("[n]"));
+    }
+
+    #[test]
+    fn filename_step_placeholder() {
+        let mut app = app_at(Step::FileName);
+        app.default_script = "run-10GB-I.sh".into();
+        let text = render(&mut app);
+        assert!(text.contains("run-10GB-I.sh"));
+        assert!(text.contains("(default)"));
+
+        app.script_name = "custom.sh".into();
+        let text = render(&mut app);
+        assert!(text.contains("custom.sh"));
+        assert!(!text.contains("run-10GB-I.sh"));
+    }
+
+    #[test]
+    fn inject_completions_render() {
+        let mut app = app_at(Step::InjectPaths);
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_else(|_| "/home/user".into());
+        let notes = format!("{home}/notes.txt");
+        let pics = format!("{home}/pics/");
+        app.completions = vec![notes.clone(), pics.clone()];
+        let text = render(&mut app);
+        assert!(text.contains("Completions"));
+        assert!(text.contains(&notes));
+        assert!(text.contains(&pics));
+    }
+
+    #[test]
+    fn overwrite_warning_is_a_toast() {
+        let mut app = app_at(Step::ExtractDest);
+        app.extract_overwrite = Some("/tmp/out/file.zip".into());
+        let text = render(&mut app);
+        assert!(text.contains("already exists"));
+        assert!(text.contains("[Enter]"));
+        assert!(text.contains("go back"));
+    }
+
+    #[test]
+    fn banner_rotates_and_hides() {
+        let text = |line: Line| -> String {
+            line.spans.iter().map(|span| span.content.to_string()).collect()
+        };
+
+        assert!(text(banner_line(3000, 100)).contains("star on Github"));
+        assert!(text(banner_line(10000, 100)).contains("donate"));
+        assert!(text(banner_line(17000, 100)).contains("turn off"));
+
+        // fade in and out within the 7 s window
+        assert_eq!(banner_level(0), 0);
+        assert_eq!(banner_level(3500), 5);
+        assert!(banner_level(6900) < 5);
+
+        // too narrow: icon only
+        assert!(!text(banner_line(3000, 20)).contains("Github"));
+
+        // hidden on the creation screen
+        let mut app = app_at(Step::Confirm);
+        let rendered = render(&mut app);
+        assert!(!rendered.contains("star on Github"));
+        assert!(!rendered.contains("donate"));
+        assert!(!rendered.contains("turn off"));
+
+        // hidden when disabled
+        let mut app = app_at(Step::Start);
+        app.banner = false;
+        let rendered = render(&mut app);
+        assert!(!rendered.contains("star on Github"));
+    }
+
+    #[test]
+    fn password_eye_has_hitbox() {
+        let mut app = app_at(Step::Account);
+        app.password = crate::input::TextInput::new("opencode");
+        let text = render(&mut app);
+        assert!(text.contains("****"));
+        let hit = app.eye_hits[0].expect("password eye hitbox");
+        app.handle_mouse(hit.x, hit.y);
+        assert!(app.show_password);
+    }
+}

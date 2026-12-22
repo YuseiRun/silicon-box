@@ -1,0 +1,1424 @@
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use crate::{
+    app::{Editor, NetMode, DEFAULT_EXTRACT_COMMAND},
+    packages::PackageCheck,
+    usb::UsbDevice,
+};
+
+pub const VM_NAME: &str = "opencode-vm";
+pub const HOSTNAME: &str = "silicon-box";
+pub const DISK: &str = "vm.qcow2";
+pub const ISO_NAME: &str = "archlinux-x86_64.iso";
+pub const ISO_URL: &str = "https://geo.mirror.pkgbuild.com/iso/latest/archlinux-x86_64.iso";
+pub const MIRROR_ISO_LISTING: &str = "https://geo.mirror.pkgbuild.com/iso/latest/";
+
+const RUN_TEMPLATE: &str = include_str!("../templates/run-vm.sh");
+const INSTALL_TEMPLATE: &str = include_str!("../templates/install-vm.sh");
+const GUEST_TEMPLATE: &str = include_str!("../templates/guest-setup.sh");
+const TARGET_TEMPLATE: &str = include_str!("../templates/target-setup.sh");
+const EXPAND_TEMPLATE: &str = include_str!("../templates/expand-vm.sh");
+const EXPAND_GUEST_TEMPLATE: &str = include_str!("../templates/expand-guest.sh");
+const EDIT_NET_TEMPLATE: &str = include_str!("../templates/edit-net-vm.sh");
+const EDIT_NET_GUEST_TEMPLATE: &str = include_str!("../templates/edit-net-guest.sh");
+const EXTRACT_TEMPLATE: &str = include_str!("../templates/extract-vm.sh");
+const EXTRACT_GUEST_TEMPLATE: &str = include_str!("../templates/extract-guest.sh");
+const INJECT_TEMPLATE: &str = include_str!("../templates/inject-vm.sh");
+const INJECT_GUEST_TEMPLATE: &str = include_str!("../templates/inject-guest.sh");
+const DRIVER_TEMPLATE: &str = include_str!("../templates/drive.sh");
+const UPDATE_ISO_TEMPLATE: &str = include_str!("../templates/update-iso.sh");
+
+const INTERNET_ONLY_RULES: &str = r##"#!/usr/sbin/nft -f
+# Internet-only egress: drop all private/LAN destinations, keep WAN
+# and the QEMU/SLIRP DNS proxy at 10.0.2.3.
+flush ruleset
+
+table inet filter {
+    chain input {
+        type filter hook input priority filter; policy drop;
+        iifname "lo" accept
+        ct state established,related accept
+        udp sport 67 accept
+        icmp type echo-request accept
+    }
+
+    chain output {
+        type filter hook output priority filter; policy accept;
+        oifname "lo" accept
+        udp dport 67 accept
+        ip daddr 10.0.2.3 udp dport 53 accept
+        ip daddr 10.0.2.3 tcp dport 53 accept
+        ip daddr { 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } drop
+        ip6 daddr { ::1, fc00::/7, fe80::/10 } drop
+    }
+}"##;
+
+const LAN_ONLY_RULES: &str = r##"#!/usr/sbin/nft -f
+# LAN-only egress: allow private destinations, drop the internet.
+flush ruleset
+
+table inet filter {
+    chain input {
+        type filter hook input priority filter; policy drop;
+        iifname "lo" accept
+        ct state established,related accept
+        udp sport 67 accept
+        icmp type echo-request accept
+    }
+
+    chain output {
+        type filter hook output priority filter; policy accept;
+        oifname "lo" accept
+        udp dport 67 accept
+        ip daddr 10.0.2.3 udp dport 53 accept
+        ip daddr 10.0.2.3 tcp dport 53 accept
+        ip daddr != { 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } drop
+        ip6 daddr != { ::1, fc00::/7, fe80::/10 } drop
+    }
+}"##;
+
+pub struct Options {
+    pub disk_gib: u64,
+    pub memory_gib: u64,
+    pub net: NetMode,
+    pub username: String,
+    pub password: String,
+    pub root_password: String,
+    pub autologin: bool,
+    pub packages: Vec<PackageCheck>,
+    pub script_name: String,
+    pub gui: bool,
+    pub editor: Editor,
+    pub tool: Option<PackageCheck>,
+    /// where the Arch ISO is kept (templates look there first)
+    pub iso_dir: PathBuf,
+}
+
+pub fn generate(
+    options: &Options,
+    usbs: &[&UsbDevice],
+    out: &Path,
+) -> io::Result<Vec<PathBuf>> {
+    // ---- run-vm.sh -------------------------------------------------------
+    // written by write_run_script() below, together with vm.conf
+
+    // ---- install-vm.sh ---------------------------------------------------
+    let mut extra_packages = String::new();
+    if !usbs.is_empty() {
+        extra_packages.push_str(" usbutils libusb");
+    }
+    if options.gui {
+        // headless GUI testing: weston's headless backend + software GL
+        extra_packages.push_str(" weston mesa");
+    }
+
+    let autologin_setup = if options.autologin {
+        format!(
+            r#"echo '### [target] serial console autologin'
+mkdir -p /etc/systemd/system/serial-getty@ttyS0.service.d
+cat > /etc/systemd/system/serial-getty@ttyS0.service.d/autologin.conf <<'EOF'
+[Service]
+ExecStart=
+ExecStart=-/sbin/agetty --autologin {username} --noclear %I xterm-256color
+EOF
+"#,
+            username = options.username
+        )
+    } else {
+        "echo '### [target] serial console: manual login'\n".to_string()
+    };
+
+    let tool_setup = match &options.tool {
+        Some(tool) if tool.name == "opencode" => format!(
+            r#"echo '### [target] opencode'
+sudo -u {user} -H bash -lc 'curl -fsSL https://opencode.ai/install | bash'
+grep -q '.opencode/bin' /home/{user}/.bashrc || echo 'export PATH="$HOME/.opencode/bin:$PATH"' >> /home/{user}/.bashrc
+sudo -u {user} -H /home/{user}/.opencode/bin/opencode --version
+"#,
+            user = options.username
+        ),
+        Some(tool) => format!(
+            "echo '### [target] tool: {} (installed as package {})'\n",
+            tool.name, tool.name
+        ),
+        None => String::new(),
+    };
+
+    // the selected tool is installed as a package unless it is opencode
+    let mut packages_to_install = options.packages.clone();
+    if let Some(tool) = &options.tool {
+        if tool.name != "opencode" {
+            packages_to_install.push(tool.clone());
+        }
+    }
+
+    let target = TARGET_TEMPLATE
+        .replace("@HOSTNAME@", HOSTNAME)
+        .replace("@USERNAME@", &options.username)
+        .replace("@PASSWORD_Q@", &shell_quote(&options.password))
+        .replace("@ROOT_PASSWORD_Q@", &shell_quote(&options.root_password))
+        .replace("@AUTOLOGIN_SETUP@", &autologin_setup)
+        .replace("@TOOL_SETUP@", &tool_setup)
+        .replace("@NETWORK_SETUP@", &network_setup(options.net))
+        .replace("@WIRELESS_SETUP@", &wireless_setup(options.net))
+        .replace("@NFTABLES_SETUP@", &nftables_setup(options.net))
+        .replace(
+            "@PACKAGE_SETUP@",
+            &package_setup(&packages_to_install, &options.username),
+        );
+
+    let resolv_fix = if options.net.needs_network() {
+        "rm -f \"$MNT/etc/resolv.conf\"\nln -s /run/systemd/resolve/stub-resolv.conf \"$MNT/etc/resolv.conf\"\n"
+    } else {
+        ""
+    };
+
+    let editor_package = match options.editor.package() {
+        Some(package) => format!(" {package}"),
+        None => String::new(),
+    };
+
+    let guest = GUEST_TEMPLATE
+        .replace("@EDITOR_PACKAGE@", &editor_package)
+        .replace("@EXTRA_PACKAGES@", &extra_packages)
+        .replace("@RESOLV_FIX@", resolv_fix)
+        .replace("@TARGET_SETUP@", &target);
+
+    let install = INSTALL_TEMPLATE
+        .replace("@VM_NAME@", VM_NAME)
+        .replace("@DISK@", DISK)
+        .replace("@DISK_SIZE@", &format!("{}G", options.disk_gib))
+        .replace("@ISO_NAME@", ISO_NAME)
+        .replace("@ISO_URL@", ISO_URL)
+        .replace("@ISO_DIR@", &iso_dir_literal(&options.iso_dir))
+        .replace("@GUEST_SETUP@", &guest)
+        .replace("@DRIVER@", DRIVER_TEMPLATE.trim_end());
+
+    // ---- write -----------------------------------------------------------
+    let mut written = Vec::new();
+    written.push(write_run_script(
+        out,
+        &options.script_name,
+        options.net,
+        usbs,
+        DISK,
+        options.memory_gib,
+    )?);
+    let path = out.join("install-vm.sh");
+    fs::write(&path, install)?;
+    make_executable(&path)?;
+    written.push(path);
+    Ok(written)
+}
+
+fn run_qemu_lines(net: NetMode, usbs: &[&UsbDevice], disk: &str, memory_gib: u64) -> Vec<String> {
+    let mut lines = vec![
+        format!("-name {VM_NAME}"),
+        "-enable-kvm".to_string(),
+        "-cpu host".to_string(),
+        format!("-m {memory_gib}G"),
+        "-smp 4".to_string(),
+        format!("-drive file={disk},format=qcow2,if=virtio"),
+    ];
+    if net.needs_network() {
+        lines.push("-netdev user,id=net0,ipv6=off".into());
+        lines.push("-device virtio-net-pci,netdev=net0".into());
+    }
+    if !usbs.is_empty() {
+        lines.push("-device qemu-xhci,id=xhci".into());
+        for usb in usbs {
+            lines.push(format!(
+                "-device usb-host,vendorid=0x{},productid=0x{}",
+                usb.vendor, usb.product
+            ));
+        }
+    }
+    lines.push("-nographic".into());
+    lines
+}
+
+pub fn build_run_script(net: NetMode, usbs: &[&UsbDevice], disk: &str, memory_gib: u64) -> String {
+    RUN_TEMPLATE
+        .replace("@VM_NAME@", VM_NAME)
+        .replace(
+            "@QEMU_ARGS@",
+            &run_qemu_lines(net, usbs, disk, memory_gib).join(" \\\n  "),
+        )
+}
+
+/// Write a launch script (and `vm.conf`, which remembers the settings).
+pub fn write_run_script(
+    dir: &Path,
+    script_name: &str,
+    net: NetMode,
+    usbs: &[&UsbDevice],
+    disk: &str,
+    memory_gib: u64,
+) -> io::Result<PathBuf> {
+    let path = dir.join(script_name);
+    fs::write(&path, build_run_script(net, usbs, disk, memory_gib))?;
+    make_executable(&path)?;
+    fs::write(
+        dir.join("vm.conf"),
+        format!(
+            "disk={disk}\nnet={}\nmem={memory_gib}\nscript={script_name}\n",
+            net.key()
+        ),
+    )?;
+    Ok(path)
+}
+
+#[derive(Default)]
+pub struct RunConfig {
+    pub usbs: Vec<(String, String)>,
+    pub net: Option<NetMode>,
+    pub memory_gib: Option<u64>,
+    /// launch script name, only when it was generated by silicon-box
+    pub script: Option<String>,
+}
+
+/// Default launch script name: run-{SIZE}GB-{A|I|L|N}.sh
+pub fn default_script_name(size_gib: u64, net: NetMode) -> String {
+    format!("run-{size_gib}GB-{}.sh", net.letter())
+}
+
+/// Append -1, -2, ... until the name is free in `dir`.
+pub fn unique_script_name(dir: &Path, base: &str) -> String {
+    if !dir.join(base).exists() {
+        return base.to_string();
+    }
+    let stem = base.strip_suffix(".sh").unwrap_or(base);
+    let mut n = 1;
+    loop {
+        let candidate = format!("{stem}-{n}.sh");
+        if !dir.join(&candidate).exists() {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Read the VM's current USB/network settings back from `vm.conf` and/or
+/// its launch script (`run-vm.sh`, `run-*.sh`, or another qemu script).
+pub fn read_run_config(dir: &Path) -> RunConfig {
+    let mut net = None;
+    let mut memory_gib = None;
+    let mut saved_script = None;
+    let mut from_conf = false;
+    if let Ok(text) = fs::read_to_string(dir.join("vm.conf")) {
+        for line in text.lines() {
+            if let Some(value) = line.strip_prefix("net=") {
+                net = NetMode::from_key(value);
+            }
+            if let Some(value) = line.strip_prefix("mem=") {
+                memory_gib = value.parse().ok();
+            }
+            if let Some(value) = line.strip_prefix("script=") {
+                saved_script = Some(value.to_string());
+                from_conf = true;
+            }
+        }
+    }
+
+    let mut source = saved_script
+        .as_deref()
+        .map(|name| dir.join(name))
+        .filter(|path| path.is_file());
+    if source.is_none() && dir.join("run-vm.sh").is_file() {
+        source = Some(dir.join("run-vm.sh"));
+    }
+    if source.is_none() {
+        if let Ok(entries) = fs::read_dir(dir) {
+            let mut candidates: Vec<PathBuf> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "sh"))
+                .filter(|path| {
+                    !matches!(
+                        path.file_name().and_then(|name| name.to_str()),
+                        Some(
+                            "install-vm.sh"
+                                | "expand-vm.sh"
+                                | "edit-net-vm.sh"
+                                | "extract-vm.sh"
+                        )
+                    )
+                })
+                .collect();
+            // prefer our generated run-*.sh scripts over anything else
+            candidates.sort_by_key(|path| {
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                (!name.starts_with("run-"), name)
+            });
+            // a boot script runs qemu without an ISO (-cdrom); the
+            // appliance scripts all boot the ISO
+            source = candidates.into_iter().find(|path| {
+                active_text(path)
+                    .map(|text| {
+                        text.contains("qemu-system-x86_64") && !text.contains("-cdrom")
+                    })
+                    .unwrap_or(false)
+            });
+        }
+    }
+
+    let mut usbs = Vec::new();
+    let mut script = None;
+    if let Some(path) = source {
+        if let Ok(text) = fs::read_to_string(&path) {
+            usbs = text.lines().filter_map(parse_usb_line).collect();
+            let active = active_text(&path).unwrap_or_default();
+            if net.is_none() {
+                net = Some(if active.contains("-netdev user") {
+                    NetMode::InternetOnly
+                } else {
+                    NetMode::None
+                });
+            }
+            if from_conf || text.contains("generated by silicon-box") {
+                script = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string());
+            }
+        }
+    }
+    RunConfig {
+        usbs,
+        net,
+        memory_gib,
+        script,
+    }
+}
+
+/// Boot scripts in `dir` (qemu without an ISO), run-*.sh first.
+pub fn boot_scripts(dir: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<String> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "sh"))
+        .filter(|path| {
+            active_text(path)
+                .map(|text| text.contains("qemu-system-x86_64") && !text.contains("-cdrom"))
+                .unwrap_or(false)
+        })
+        .filter_map(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().to_string())
+        })
+        .collect();
+    found.sort_by_key(|name| (!name.starts_with("run-"), name.clone()));
+    found
+}
+
+/// Point the VM's `vm.conf` at an existing launch script.
+pub fn set_run_script(dir: &Path, script: &str) -> io::Result<()> {
+    let config = read_run_config(dir);
+    let disk = fs::read_to_string(dir.join("vm.conf"))
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|line| {
+                line.strip_prefix("disk=").map(|value| value.to_string())
+            })
+        })
+        .unwrap_or_default();
+    fs::write(
+        dir.join("vm.conf"),
+        format!(
+            "disk={disk}
+net={}
+mem={}
+script={script}
+",
+            config.net.unwrap_or(NetMode::InternetOnly).key(),
+            config.memory_gib.unwrap_or(4),
+        ),
+    )
+}
+
+/// Script text without comment lines, so a comment mentioning `-cdrom`
+/// cannot make a boot script look like an ISO appliance.
+fn active_text(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    Some(
+        text.lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+fn parse_usb_line(line: &str) -> Option<(String, String)> {
+    let rest = line.split("usb-host,").nth(1)?;
+    let mut vendor = None;
+    let mut product = None;
+    for part in rest.split(',') {
+        let part = part.trim();
+        if let Some(value) = part.strip_prefix("vendorid=0x") {
+            vendor = Some(hex_id(value));
+        }
+        if let Some(value) = part.strip_prefix("productid=0x") {
+            product = Some(hex_id(value));
+        }
+    }
+    Some((vendor?, product?))
+}
+
+fn hex_id(value: &str) -> String {
+    value
+        .chars()
+        .take_while(|c| c.is_ascii_hexdigit())
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+/// Generate `edit-net-vm.sh`: rewrites the guest firewall offline.
+pub fn generate_edit_net(disk: &str, net: NetMode, iso_dir: &Path, out: &Path) -> io::Result<PathBuf> {
+    let rules = match net {
+        NetMode::InternetAndLan => "flush ruleset",
+        NetMode::InternetOnly | NetMode::None => INTERNET_ONLY_RULES.trim_end(),
+        NetMode::LanOnly => LAN_ONLY_RULES.trim_end(),
+    };
+    let enable = if net == NetMode::InternetAndLan { "0" } else { "1" };
+
+    let guest = EDIT_NET_GUEST_TEMPLATE
+        .replace("@NFT_RULES@", rules)
+        .replace("@ENABLE_NFT@", enable);
+
+    let script = EDIT_NET_TEMPLATE
+        .replace("@VM_NAME@", VM_NAME)
+        .replace("@DISK@", disk)
+        .replace("@ISO_NAME@", ISO_NAME)
+        .replace("@ISO_URL@", ISO_URL)
+        .replace("@ISO_DIR@", &iso_dir_literal(iso_dir))
+        .replace("@GUEST_EDIT_NET@", &guest)
+        .replace("@DRIVER@", DRIVER_TEMPLATE.trim_end());
+
+    let path = out.join("edit-net-vm.sh");
+    fs::write(&path, script)?;
+    make_executable(&path)?;
+    Ok(path)
+}
+
+/// Generate `extract-vm.sh`: copies a file/folder out of the VM image.
+pub fn generate_extract(
+    disk: &str,
+    path: &str,
+    dest: &Path,
+    command: &str,
+    iso_dir: &Path,
+    out: &Path,
+) -> io::Result<PathBuf> {
+    let command = if command.trim().is_empty() {
+        DEFAULT_EXTRACT_COMMAND
+    } else {
+        command
+    };
+
+    // the space check only makes sense for the default full copy
+    let space_check = if command == DEFAULT_EXTRACT_COMMAND {
+        r####"if [ -n "$AVAIL" ] && [ "$SIZE" -gt "$AVAIL" ]; then
+    echo "### EXTRACT_NO_SPACE need=$SIZE available=$AVAIL"
+    umount "$OUT" || true
+    umount "$MNT" || true
+    exit 1
+fi"####
+    } else {
+        ""
+    };
+
+    let guest = EXTRACT_GUEST_TEMPLATE
+        .replace("@EXTRACT_PATH_Q@", &shell_quote(&format!("/mnt{path}")))
+        .replace("@EXTRACT_PATH@", &shell_quote(path))
+        .replace("@EXTRACT_COMMAND_Q@", &shell_quote(command))
+        .replace("@SPACE_CHECK@", space_check);
+
+    let script = EXTRACT_TEMPLATE
+        .replace("@VM_NAME@", VM_NAME)
+        .replace("@ISO_NAME@", ISO_NAME)
+        .replace("@ISO_URL@", ISO_URL)
+        .replace("@ISO_DIR@", &iso_dir_literal(iso_dir))
+        .replace("@DEST@", &shell_quote(&dest.display().to_string()))
+        .replace("@GUEST_EXTRACT@", guest.trim_end())
+        .replace("@DRIVER@", DRIVER_TEMPLATE.trim_end())
+        // fills IMAGE_NAME in the guest as well
+        .replace("@DISK@", disk);
+
+    let file = out.join("extract-vm.sh");
+    fs::write(&file, script)?;
+    make_executable(&file)?;
+    Ok(file)
+}
+
+/// Generate `inject-vm.sh`: copies host files into the VM image.
+pub fn generate_inject(
+    disk: &str,
+    items: &[String],
+    dest: &str,
+    iso_dir: &Path,
+    out: &Path,
+) -> io::Result<PathBuf> {
+    let mut virtfs = String::new();
+    let mut mounts = String::new();
+    let mut copies = String::new();
+    let mut unmounts = String::new();
+
+    for (index, item) in items.iter().enumerate() {
+        let path = Path::new(item);
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("/"));
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+
+        virtfs.push_str(&format!(
+            "  -virtfs local,path={},mount_tag=src{index},security_model=none \\\n",
+            shell_quote(&parent.display().to_string())
+        ));
+        mounts.push_str(&format!(
+            "mkdir -p /src{index}\nmount -t 9p -o trans=virtio,version=9p2000.L src{index} /src{index}\n"
+        ));
+        copies.push_str(&format!(
+            "cp -a /src{index}/{} \"$MNT$DEST\"/ || echo 'warning: failed to copy #{}'\n",
+            shell_quote(&name),
+            index
+        ));
+        unmounts.push_str(&format!("umount /src{index}\n"));
+    }
+
+    let guest = INJECT_GUEST_TEMPLATE
+        .replace("@DEST_Q@", &shell_quote(dest))
+        .replace("@MOUNTS@", mounts.trim_end())
+        .replace("@COPIES@", copies.trim_end())
+        .replace("@UNMOUNTS@", unmounts.trim_end());
+
+    let script = INJECT_TEMPLATE
+        .replace("@VM_NAME@", VM_NAME)
+        .replace("@ISO_NAME@", ISO_NAME)
+        .replace("@ISO_URL@", ISO_URL)
+        .replace("@ISO_DIR@", &iso_dir_literal(iso_dir))
+        .replace("@VIRTFS@", virtfs.trim_end())
+        .replace("@GUEST_INJECT@", guest.trim_end())
+        .replace("@DRIVER@", DRIVER_TEMPLATE.trim_end())
+        .replace("@DISK@", disk);
+
+    let file = out.join("inject-vm.sh");
+    fs::write(&file, script)?;
+    make_executable(&file)?;
+    Ok(file)
+}
+
+fn make_executable(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// The ISO folder as a shell literal for the templates.
+fn iso_dir_literal(dir: &Path) -> String {
+    shell_quote(&dir.display().to_string())
+}
+
+/// Where the ISO lives when the ISO folder setting is empty.
+pub fn default_iso_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("share"))
+        })
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("silicon-box")
+}
+
+/// Parse the build date out of an archiso UUID such as
+/// `2026-12-01-16-10-24-00` (the fields are the date, zero padded).
+pub fn iso_date_from_uuid(uuid: &str) -> Option<String> {
+    let fields: Vec<&str> = uuid.split('-').collect();
+    if fields.len() < 3 {
+        return None;
+    }
+    let (year, month, day) = (fields[0], fields[1], fields[2]);
+    if year.len() != 4 || month.len() != 2 || day.len() != 2 {
+        return None;
+    }
+    if !year
+        .chars()
+        .chain(month.chars())
+        .chain(day.chars())
+        .all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(format!("{year}.{month}.{day}"))
+}
+
+/// Build date of the local ISO, read from the archiso UUID embedded in its
+/// boot config (falls back to the volume label for very old ISOs).
+pub fn iso_build_date(path: &Path) -> Option<String> {
+    let output = Command::new("bsdtar")
+        .arg("-xOf")
+        .arg(path)
+        .arg("loader/entries/01-archiso-linux.conf")
+        .output()
+        .ok()?;
+    if output.status.success() {
+        let text = String::from_utf8_lossy(&output.stdout);
+        if let Some(uuid) = text
+            .split("archisosearchuuid=")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+        {
+            if let Some(date) = iso_date_from_uuid(uuid) {
+                return Some(date);
+            }
+        }
+    }
+
+    // ARCH_202612 style label: only the month is known
+    let output = Command::new("blkid").args(["-o", "value", "-s", "LABEL"]).arg(path).output().ok()?;
+    let label = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let rest = label.strip_prefix("ARCH_")?;
+    if rest.len() != 6 || !rest.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(format!("{}.{}", &rest[..4], &rest[4..]))
+}
+
+/// Newest `archlinux-YYYY.MM.DD-x86_64.iso` date in a mirror listing.
+pub fn latest_iso_date(listing: &str) -> Option<String> {
+    let marker = "archlinux-";
+    let mut latest: Option<String> = None;
+    let mut rest = listing;
+    while let Some(pos) = rest.find(marker) {
+        let candidate = &rest[pos + marker.len()..];
+        if let Some(end) = candidate.find("-x86_64.iso") {
+            let stamp = &candidate[..end];
+            if is_date_stamp(stamp) && latest.as_deref().map(|l| stamp > l).unwrap_or(true) {
+                latest = Some(stamp.to_string());
+            }
+        }
+        rest = candidate;
+    }
+    latest
+}
+
+fn is_date_stamp(stamp: &str) -> bool {
+    let parts: Vec<&str> = stamp.split('.').collect();
+    parts.len() == 3
+        && parts[0].len() == 4
+        && parts[1].len() == 2
+        && parts[2].len() == 2
+        && parts
+            .iter()
+            .all(|part| part.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Move the ISO from one folder to another. Returns the new path when a
+/// file was moved, None when there was nothing to move. A cross-device
+/// rename fails - fall back to copy + delete.
+pub fn move_iso(from_dir: &Path, to_dir: &Path) -> io::Result<Option<PathBuf>> {
+    let from = from_dir.join(ISO_NAME);
+    if !from.is_file() {
+        return Ok(None);
+    }
+    let to = to_dir.join(ISO_NAME);
+    if from == to {
+        return Ok(None);
+    }
+    fs::create_dir_all(to_dir)?;
+    if to.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} already exists", to.display()),
+        ));
+    }
+    if fs::rename(&from, &to).is_err() {
+        fs::copy(&from, &to)?;
+        fs::remove_file(&from)?;
+    }
+    Ok(Some(to))
+}
+
+/// Name for the ISO that is swapped out: `<iso>.old-<date>`, numbered if
+/// that name is taken already.
+pub fn old_iso_path(iso_dir: &Path, date: &str) -> PathBuf {
+    let base = format!("{ISO_NAME}.old-{date}");
+    let mut candidate = iso_dir.join(&base);
+    let mut n = 1;
+    while candidate.exists() {
+        candidate = iso_dir.join(format!("{base}-{n}"));
+        n += 1;
+    }
+    candidate
+}
+
+/// Today as YYYY.MM.DD (uses the local clock via the Unix epoch).
+pub fn today_stamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let (year, month, day) = civil_from_days((secs / 86_400) as i64);
+    format!("{year:04}.{month:02}.{day:02}")
+}
+
+/// Days since 1970-01-01 to a calendar date (Howard Hinnant's algorithm).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Write `update-iso.sh`: downloads the new ISO next to the old one and only
+/// swaps them after the download finished.
+pub fn generate_update_iso(iso_dir: &Path, old_path: &Path) -> io::Result<PathBuf> {
+    fs::create_dir_all(iso_dir)?;
+    let script = UPDATE_ISO_TEMPLATE
+        .replace("@ISO_DIR@", &iso_dir_literal(iso_dir))
+        .replace("@ISO_NAME@", ISO_NAME)
+        .replace("@ISO_URL@", ISO_URL)
+        .replace("@OLD_ISO@", &shell_quote(&old_path.display().to_string()));
+    let path = iso_dir.join("update-iso.sh");
+    fs::write(&path, script)?;
+    make_executable(&path)?;
+    Ok(path)
+}
+
+/// Generate `expand-vm.sh` for an existing VM image.
+pub fn generate_expand(disk: &str, total_gib: u64, iso_dir: &Path, out: &Path) -> io::Result<PathBuf> {
+    let script = EXPAND_TEMPLATE
+        .replace("@VM_NAME@", VM_NAME)
+        .replace("@DISK@", disk)
+        .replace("@DISK_SIZE@", &format!("{total_gib}G"))
+        .replace("@ISO_NAME@", ISO_NAME)
+        .replace("@ISO_URL@", ISO_URL)
+        .replace("@ISO_DIR@", &iso_dir_literal(iso_dir))
+        .replace("@GUEST_EXPAND@", EXPAND_GUEST_TEMPLATE.trim_end())
+        .replace("@DRIVER@", DRIVER_TEMPLATE.trim_end());
+
+    let path = out.join("expand-vm.sh");
+    fs::write(&path, script)?;
+    make_executable(&path)?;
+    Ok(path)
+}
+
+fn network_setup(net: NetMode) -> String {
+    if !net.needs_network() {
+        return String::new();
+    }
+    r#"echo '### [target] networking'
+mkdir -p /etc/systemd/network
+cat > /etc/systemd/network/20-wired.network <<'EOF'
+[Match]
+Type=ether
+
+[Network]
+DHCP=yes
+EOF
+systemctl enable systemd-networkd.service
+systemctl enable systemd-resolved.service
+"#
+    .to_string()
+}
+
+fn wireless_setup(net: NetMode) -> String {
+    if !net.needs_network() {
+        return String::new();
+    }
+    r#"echo '### [target] wireless'
+systemctl enable iwd.service
+mkdir -p /etc/iwd
+cat > /etc/iwd/main.conf <<'EOF'
+[General]
+EnableNetworkConfiguration=true
+EOF
+"#
+    .to_string()
+}
+
+fn nftables_setup(net: NetMode) -> String {
+    let rules = match net {
+        NetMode::InternetOnly => INTERNET_ONLY_RULES,
+        NetMode::LanOnly => LAN_ONLY_RULES,
+        _ => return String::new(),
+    };
+    format!(
+        "echo '### [target] firewall'\ncat > /etc/nftables.conf <<'NFT_EOF'\n{rules}\nNFT_EOF\nsystemctl enable nftables.service\n"
+    )
+}
+
+/// Install extra packages one by one inside the VM: try the official repos
+/// first, fall back to the AUR (building yay on demand), skip on failure.
+fn package_setup(packages: &[PackageCheck], username: &str) -> String {
+    if packages.is_empty() {
+        return "echo '### [target] extra packages: none'\n".to_string();
+    }
+
+    let mut script = String::from("echo '### [target] extra packages'\n");
+    script.push_str(&format!(
+        r#"ensure_yay() {{
+    if ! command -v yay >/dev/null; then
+        echo '### [target] building yay for AUR packages'
+        sudo -u {username} -H bash -c 'rm -rf /tmp/yay && git clone --depth 1 https://aur.archlinux.org/yay.git /tmp/yay && cd /tmp/yay && makepkg -si --noconfirm' || echo 'warning: yay failed to build'
+    fi
+}}
+"#
+    ));
+    for package in packages {
+        script.push_str(&format!(
+            "pacman -S --noconfirm --needed {name} || {{ ensure_yay; sudo -u {username} -H yay -S --noconfirm --needed {name}; }} || echo 'warning: {name} failed to install'\n",
+            name = shell_quote(&package.name),
+        ));
+    }
+    script
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::packages::Source;
+
+    fn options(net: NetMode) -> Options {
+        Options {
+            disk_gib: 10,
+            memory_gib: 4,
+            net,
+            username: "opencode".into(),
+            password: "opencode".into(),
+            root_password: "hunter2".into(),
+            autologin: true,
+            packages: Vec::new(),
+            script_name: "run-10GB-I.sh".into(),
+            gui: false,
+            editor: Editor::Vim,
+            tool: Some(PackageCheck {
+                name: "opencode".into(),
+                source: Source::Official,
+            }),
+            iso_dir: default_iso_dir(),
+        }
+    }
+
+    fn out_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("silicon-box-test-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn usb() -> UsbDevice {
+        UsbDevice {
+            vendor: "045e".into(),
+            product: "02c4".into(),
+            name: "Microsoft Corp. Xbox NUI Sensor".into(),
+            bus: "4".into(),
+            port: "6".into(),
+            speed: "5000".into(),
+        }
+    }
+
+    #[test]
+    fn internet_only_blocks_lan() {
+        let dir = out_dir("internet");
+        let files = generate(&options(NetMode::InternetOnly), &[], &dir).unwrap();
+        assert_eq!(files.len(), 2);
+
+        let install = fs::read_to_string(dir.join("install-vm.sh")).unwrap();
+        assert!(install.contains("192.168.0.0/16"));
+        assert!(install.contains("nftables.service"));
+        assert!(install.contains("10G"));
+        assert!(install.contains("iwd.service"));
+        assert!(install.contains("--autologin opencode"));
+        assert!(install.contains("hunter2"));
+
+        let run = fs::read_to_string(dir.join("run-10GB-I.sh")).unwrap();
+        assert!(run.contains("virtio-net-pci"));
+        assert!(!run.contains("usb-host"));
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn no_network_omits_nic_and_firewall() {
+        let dir = out_dir("none");
+        let mut opts = options(NetMode::None);
+        opts.autologin = false;
+        generate(&opts, &[], &dir).unwrap();
+
+        let run = fs::read_to_string(dir.join("run-10GB-I.sh")).unwrap();
+        assert!(!run.contains("netdev"));
+
+        let install = fs::read_to_string(dir.join("install-vm.sh")).unwrap();
+        assert!(!install.contains("nftables.service"));
+        assert!(!install.contains("iwd.service"));
+        assert!(!install.contains("--autologin"));
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lan_only_drops_public_instead() {
+        let dir = out_dir("lan");
+        generate(&options(NetMode::LanOnly), &[], &dir).unwrap();
+        let install = fs::read_to_string(dir.join("install-vm.sh")).unwrap();
+        assert!(install.contains("ip daddr != { 10.0.0.0/8"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn usb_devices_are_passed_through() {
+        let dir = out_dir("usb");
+        let device = usb();
+        generate(&options(NetMode::InternetAndLan), &[&device], &dir).unwrap();
+
+        let run = fs::read_to_string(dir.join("run-10GB-I.sh")).unwrap();
+        assert!(run.contains("usb-host,vendorid=0x045e,productid=0x02c4"));
+        assert!(run.contains("qemu-xhci"));
+
+        let install = fs::read_to_string(dir.join("install-vm.sh")).unwrap();
+        assert!(install.contains("usbutils libusb"));
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn passwords_are_shell_quoted() {
+        assert_eq!(shell_quote("simple"), "'simple'");
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn packages_are_installed_one_by_one() {
+        let dir = out_dir("packages");
+        let mut opts = options(NetMode::InternetOnly);
+        opts.packages = vec![
+            PackageCheck {
+                name: "git".into(),
+                source: Source::Official,
+            },
+            PackageCheck {
+                name: "paru".into(),
+                source: Source::Aur,
+            },
+            PackageCheck {
+                name: "nope".into(),
+                source: Source::NotFound,
+            },
+        ];
+        generate(&opts, &[], &dir).unwrap();
+
+        let install = fs::read_to_string(dir.join("install-vm.sh")).unwrap();
+        assert!(install.contains("pacman -S --noconfirm --needed 'git'"));
+        assert!(install.contains("makepkg -si --noconfirm"));
+        assert!(install.contains("yay -S --noconfirm --needed 'paru'"));
+        // every name is tried inside the VM, even ones the host could not verify
+        assert!(install.contains("pacman -S --noconfirm --needed 'nope' || { ensure_yay;"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn generated_scripts_are_valid() {
+        let dir = out_dir("syntax");
+        let device = usb();
+        let mut opts = options(NetMode::InternetOnly);
+        opts.packages = vec![
+            PackageCheck {
+                name: "git".into(),
+                source: Source::Official,
+            },
+            PackageCheck {
+                name: "paru".into(),
+                source: Source::Aur,
+            },
+        ];
+        generate(&opts, &[&device], &dir).unwrap();
+
+        let install = fs::read_to_string(dir.join("install-vm.sh")).unwrap();
+        for placeholder in [
+            "@VM_NAME@",
+            "@GUEST_SETUP@",
+            "@TARGET_SETUP@",
+            "@USERNAME@",
+            "@PASSWORD_Q@",
+            "@PACKAGE_SETUP@",
+            "@ISO_DIR@",
+        ] {
+            assert!(!install.contains(placeholder), "leftover {placeholder}");
+        }
+
+        let check = |name: &str, content: &str, program: &str, args: &[&str]| {
+            let path = dir.join(name);
+            fs::write(&path, content).unwrap();
+            let out = std::process::Command::new(program)
+                .args(args)
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{name} failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        check(
+            "run.sh",
+            &fs::read_to_string(dir.join("run-10GB-I.sh")).unwrap(),
+            "bash",
+            &["-n"],
+        );
+        check("install.sh", &install, "bash", &["-n"]);
+
+        let guest = extract(&install, "SILICONBOX_GUEST_EOF");
+        check("guest.sh", &guest, "bash", &["-n"]);
+        let target = extract(&guest, "SILICONBOX_TARGET_EOF");
+        check("target.sh", &target, "bash", &["-n"]);
+
+        let driver = extract(&install, "SILICONBOX_DRIVER_EOF");
+        check("driver.sh", &driver, "bash", &["-n"]);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reads_existing_run_config() {
+        let dir = out_dir("readconfig");
+        let script = "qemu-system-x86_64 \\\n  -netdev user,id=net0 \\\n  -device usb-host,vendorid=0x045e,productid=0x02c4 \\\n  -device usb-host,vendorid=0x1234,productid=0xabcd \\\n  -nographic\n";
+        fs::write(dir.join("run-10GB-I.sh"), script).unwrap();
+
+        let config = read_run_config(&dir);
+        assert_eq!(
+            config.usbs,
+            vec![
+                ("045e".to_string(), "02c4".to_string()),
+                ("1234".to_string(), "abcd".to_string())
+            ]
+        );
+        assert_eq!(config.net, Some(NetMode::InternetOnly));
+
+        fs::write(dir.join("vm.conf"), "net=intranet\n").unwrap();
+        assert_eq!(read_run_config(&dir).net, Some(NetMode::LanOnly));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn gui_tooling_is_installed() {
+        let dir = out_dir("gui");
+        let mut opts = options(NetMode::InternetOnly);
+        opts.gui = true;
+        generate(&opts, &[], &dir).unwrap();
+        let install = fs::read_to_string(dir.join("install-vm.sh")).unwrap();
+        assert!(install.contains("weston mesa"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn connects_an_existing_launch_script() {
+        let dir = out_dir("connect");
+        fs::write(
+            dir.join("mine.sh"),
+            "#!/bin/bash\n# recovery: qemu-system-x86_64 -cdrom arch.iso\nexec qemu-system-x86_64 -nographic\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("extract-vm.sh"),
+            "qemu-system-x86_64 -cdrom a.iso\n",
+        )
+        .unwrap();
+        assert_eq!(boot_scripts(&dir), vec!["mine.sh".to_string()]);
+
+        set_run_script(&dir, "mine.sh").unwrap();
+        assert_eq!(read_run_config(&dir).script, Some("mine.sh".to_string()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ignores_appliance_scripts_when_finding_the_launcher() {
+        let dir = out_dir("launcher");
+        fs::write(
+            dir.join("extract-vm.sh"),
+            "#!/bin/bash\n# generated by silicon-box\nqemu-system-x86_64 -cdrom arch.iso -nographic\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("opencode-xb1.sh"),
+            "#!/bin/bash\nqemu-system-x86_64 -netdev user,id=net0 -drive file=vm.qcow2 -nographic\n",
+        )
+        .unwrap();
+
+        // the appliance script must not be picked, and the hand-written
+        // script is not marked as generated by this tool
+        let config = read_run_config(&dir);
+        assert!(config.script.is_none());
+        assert_eq!(config.net, Some(NetMode::InternetOnly));
+
+        fs::write(
+            dir.join("run-10GB-I.sh"),
+            "#!/bin/bash\n# Boot the opencode-vm VM (generated by silicon-box)\nqemu-system-x86_64 -drive file=vm.qcow2 -nographic\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_run_config(&dir).script,
+            Some("run-10GB-I.sh".to_string())
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn editor_choice_is_installed() {
+        let dir = out_dir("editor");
+        let mut opts = options(NetMode::InternetOnly);
+        opts.editor = Editor::Neovim;
+        generate(&opts, &[], &dir).unwrap();
+        let install = fs::read_to_string(dir.join("install-vm.sh")).unwrap();
+        assert!(install.contains("neovim"));
+        fs::remove_dir_all(&dir).unwrap();
+
+        let dir = out_dir("editor-none");
+        let mut opts = options(NetMode::InternetOnly);
+        opts.editor = Editor::None;
+        generate(&opts, &[], &dir).unwrap();
+        let install = fs::read_to_string(dir.join("install-vm.sh")).unwrap();
+        assert!(!install.contains(" vim"));
+        assert!(!install.contains("neovim"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn script_names_are_unique() {
+        assert_eq!(default_script_name(10, NetMode::InternetOnly), "run-10GB-I.sh");
+        assert_eq!(default_script_name(8, NetMode::InternetAndLan), "run-8GB-A.sh");
+        assert_eq!(default_script_name(8, NetMode::LanOnly), "run-8GB-L.sh");
+        assert_eq!(default_script_name(8, NetMode::None), "run-8GB-N.sh");
+
+        let dir = out_dir("names");
+        assert_eq!(unique_script_name(&dir, "run-10GB-I.sh"), "run-10GB-I.sh");
+        fs::write(dir.join("run-10GB-I.sh"), "").unwrap();
+        assert_eq!(unique_script_name(&dir, "run-10GB-I.sh"), "run-10GB-I-1.sh");
+        fs::write(dir.join("run-10GB-I-1.sh"), "").unwrap();
+        assert_eq!(unique_script_name(&dir, "run-10GB-I.sh"), "run-10GB-I-2.sh");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn run_config_roundtrip() {
+        let dir = out_dir("roundtrip");
+        let device = usb();
+        write_run_script(&dir, "run-10GB-L.sh", NetMode::LanOnly, &[&device], "vm.qcow2", 6)
+            .unwrap();
+
+        let config = read_run_config(&dir);
+        assert_eq!(config.net, Some(NetMode::LanOnly));
+        assert_eq!(config.memory_gib, Some(6));
+        assert_eq!(config.usbs, vec![("045e".to_string(), "02c4".to_string())]);
+        assert_eq!(config.script, Some("run-10GB-L.sh".to_string()));
+
+        let script = fs::read_to_string(dir.join("run-10GB-L.sh")).unwrap();
+        assert!(script.contains("file=vm.qcow2"));
+        assert!(script.contains("-m 6G"));
+        assert!(script.contains("usb-host,vendorid=0x045e,productid=0x02c4"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn extract_script_is_generated() {
+        let dir = out_dir("extract");
+        let dest = dir.join("out");
+        let path = generate_extract(
+            "vm.qcow2",
+            "/home/user/project",
+            &dest,
+            DEFAULT_EXTRACT_COMMAND,
+            &dir,
+            &dir,
+        )
+        .unwrap();
+        let script = fs::read_to_string(&path).unwrap();
+
+        assert!(script.contains("SRC='/mnt/home/user/project'"));
+        assert!(script.contains("hostshare"));
+        assert!(script.contains(&format!("DEST='{}'", dest.display())));
+        assert!(script.contains("EXTRACT_NO_SPACE"));
+
+        let check = |name: &str, content: &str| {
+            let file = dir.join(name);
+            fs::write(&file, content).unwrap();
+            let out = std::process::Command::new("bash")
+                .arg("-n")
+                .arg(&file)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{name} failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        check("extract.sh", &script);
+        check("extract-guest.sh", &extract(&script, "SILICONBOX_GUEST_EOF"));
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parses_iso_versions() {
+        assert_eq!(
+            iso_date_from_uuid("2026-12-01-16-10-24-00"),
+            Some("2026.12.01".into())
+        );
+        assert_eq!(iso_date_from_uuid("garbage"), None);
+        assert_eq!(iso_date_from_uuid("2026-12-x"), None);
+
+        let listing = r#"<a href="archlinux-2026.11.01-x86_64.iso">a</a>
+<a href="archlinux-2026.12.01-x86_64.iso">b</a>
+<a href="archlinux-bootstrap-2026.12.01-x86_64.tar.zst">c</a>
+<a href="archlinux-x86_64.iso">d</a>"#;
+        assert_eq!(latest_iso_date(listing), Some("2026.12.01".into()));
+        assert_eq!(latest_iso_date("nothing here"), None);
+    }
+
+    #[test]
+    fn moves_the_iso_between_folders() {
+        let dir = out_dir("iso-move");
+        let from = dir.join("from");
+        let to = dir.join("to").join("nested");
+        fs::create_dir_all(&from).unwrap();
+        fs::write(from.join(ISO_NAME), "iso").unwrap();
+
+        assert_eq!(move_iso(&from, &to).unwrap(), Some(to.join(ISO_NAME)));
+        assert!(!from.join(ISO_NAME).exists());
+        assert_eq!(fs::read_to_string(to.join(ISO_NAME)).unwrap(), "iso");
+
+        // nothing to move is fine
+        assert_eq!(move_iso(&from, &to).unwrap(), None);
+
+        // never overwrites an ISO that is already there
+        fs::write(from.join(ISO_NAME), "iso").unwrap();
+        assert!(move_iso(&from, &to).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn update_script_swaps_after_download() {
+        let dir = out_dir("iso-update");
+        let old = dir.join(format!("{ISO_NAME}.old-2026.12.22"));
+        let path = generate_update_iso(&dir, &old).unwrap();
+        let script = fs::read_to_string(&path).unwrap();
+        assert!(script.contains("$ISO_NAME.new"));
+        assert!(script.contains(&old.display().to_string()));
+        // the old ISO is renamed only after the download
+        let download = script.find("curl").unwrap();
+        let swap = script.find("swapping in the new ISO").unwrap();
+        assert!(download < swap);
+        assert!(!script.contains("@ISO_DIR@"));
+        assert!(!script.contains("@OLD_ISO@"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn dates_from_epoch_days() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(19723), (2024, 1, 1));
+        assert!(is_date_stamp("2026.12.01"));
+        assert!(!is_date_stamp("2026.12"));
+    }
+
+    #[test]
+    fn old_iso_names_are_unique() {
+        let dir = out_dir("iso-old");
+        let first = old_iso_path(&dir, "2026.12.22");
+        assert_eq!(
+            first.file_name().unwrap(),
+            "archlinux-x86_64.iso.old-2026.12.22"
+        );
+        fs::write(&first, "").unwrap();
+        let second = old_iso_path(&dir, "2026.12.22");
+        assert_eq!(
+            second.file_name().unwrap(),
+            "archlinux-x86_64.iso.old-2026.12.22-1"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn appliance_scripts_are_valid() {
+        let dir = out_dir("appliance");
+        let iso = dir.join("isos");
+        let old = iso.join(format!("{ISO_NAME}.old-2026.12.22"));
+        let files = vec![
+            generate_expand("vm.qcow2", 20, &iso, &dir).unwrap(),
+            generate_edit_net("vm.qcow2", NetMode::InternetOnly, &iso, &dir).unwrap(),
+            generate_extract(
+                "vm.qcow2",
+                "/home/user",
+                &dir.join("out"),
+                DEFAULT_EXTRACT_COMMAND,
+                &iso,
+                &dir,
+            )
+            .unwrap(),
+            generate_inject(
+                "vm.qcow2",
+                &[dir.display().to_string()],
+                "/root/inbox",
+                &iso,
+                &dir,
+            )
+            .unwrap(),
+            generate_update_iso(&iso, &old).unwrap(),
+        ];
+        for file in files {
+            let out = std::process::Command::new("bash")
+                .arg("-n")
+                .arg(&file)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{} failed:\n{}",
+                file.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let script = fs::read_to_string(&file).unwrap();
+            assert!(script.contains(&format!("ISO_DIR={}", shell_quote(&iso.display().to_string()))));
+            assert!(!script.contains("@ISO_DIR@"));
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn extract(text: &str, delim: &str) -> String {
+        let start = format!("<<'{delim}'\n");
+        let begin = text.find(&start).unwrap() + start.len();
+        let end = text[begin..].find(&format!("\n{delim}")).unwrap() + begin;
+        text[begin..end].to_string()
+    }
+}

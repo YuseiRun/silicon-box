@@ -1,0 +1,24 @@
+# Rust build output
+/target/
+**/*.rs.bk
+*.pdb
+
+# Release binaries produced by the build scripts
+/dist/
+
+# VM images and generated VM scripts
+*.iso
+*.qcow2
+vm.conf
+extract-vm.sh
+install-vm.sh
+expand-vm.sh
+edit-net-vm.sh
+run-*.sh
+
+# Editors and OS clutter
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store

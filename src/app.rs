@@ -1,0 +1,3987 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::mpsc::{self, Receiver},
+    thread,
+};
+
+use ratatui::{
+    crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
+    layout::{Position, Rect},
+};
+
+use crate::{
+    disk, generate, profiles, theme,
+    input::{Mode, Outcome, TextInput},
+    packages, registry,
+    usb::UsbDevice,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Start,
+    List,
+    Settings,
+    Updates,
+    Defaults,
+    DefaultEdit,
+    Profiles,
+    ProfileSelect,
+    ProfileName,
+    ProfileConflict,
+    Themes,
+    VmMenu,
+    ImportPath,
+    RelinkPath,
+    ExtractPath,
+    ExtractDest,
+    InjectPaths,
+    InjectDest,
+    ExtractCommand,
+    DiskSize,
+    RamSize,
+    Network,
+    UsbAsk,
+    UsbSelect,
+    Account,
+    GuiAsk,
+    EditorAsk,
+    ToolSelect,
+    Packages,
+    FileName,
+    Nickname,
+    Confirm,
+    ExpandSize,
+    EditMenu,
+    EditUsb,
+    EditNet,
+    EditMemory,
+    EditNickname,
+    ConnectScript,
+    Installing,
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Editor {
+    Vi,
+    Vim,
+    Neovim,
+    None,
+}
+
+impl Editor {
+    pub const ALL: [Editor; 4] = [Editor::Vi, Editor::Vim, Editor::Neovim, Editor::None];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Editor::Vi => "vi",
+            Editor::Vim => "vim",
+            Editor::Neovim => "neovim",
+            Editor::None => "none",
+        }
+    }
+
+    pub fn package(self) -> Option<&'static str> {
+        match self {
+            Editor::Vi => Some("vi"),
+            Editor::Vim => Some("vim"),
+            Editor::Neovim => Some("neovim"),
+            Editor::None => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetMode {
+    InternetAndLan,
+    InternetOnly,
+    LanOnly,
+    None,
+}
+
+impl NetMode {
+    pub const ALL: [NetMode; 4] = [
+        NetMode::InternetAndLan,
+        NetMode::InternetOnly,
+        NetMode::LanOnly,
+        NetMode::None,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            NetMode::InternetAndLan => "All (internet + LAN)",
+            NetMode::InternetOnly => "Internet only (no LAN)",
+            NetMode::LanOnly => "Intranet only (LAN, no internet)",
+            NetMode::None => "None (no network)",
+        }
+    }
+
+    pub fn short(self) -> &'static str {
+        match self {
+            NetMode::InternetAndLan => "All",
+            NetMode::InternetOnly => "Internet",
+            NetMode::LanOnly => "Intranet",
+            NetMode::None => "None",
+        }
+    }
+
+    pub fn needs_network(self) -> bool {
+        self != NetMode::None
+    }
+
+    /// Stable key used in `vm.conf`.
+    pub fn key(self) -> &'static str {
+        match self {
+            NetMode::InternetAndLan => "all",
+            NetMode::InternetOnly => "internet",
+            NetMode::LanOnly => "intranet",
+            NetMode::None => "none",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<NetMode> {
+        Self::ALL.iter().copied().find(|mode| mode.key() == key)
+    }
+
+    /// Single letter used in launch script names.
+    pub fn letter(self) -> char {
+        match self {
+            NetMode::InternetAndLan => 'A',
+            NetMode::InternetOnly => 'I',
+            NetMode::LanOnly => 'L',
+            NetMode::None => 'N',
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct InjectItem {
+    pub path: String,
+    pub is_dir: bool,
+    pub exists: bool,
+}
+
+pub const ACCOUNT_FIELDS: [&str; 4] = ["Username", "Password", "Root password", "Auto login"];
+
+/// Keys and labels of the defaults stored in the registry settings table.
+pub const DEFAULT_KEYS: [(&str, &str); 9] = [
+    ("default_disk", "Disk size (GiB)"),
+    ("default_ram", "RAM (GiB)"),
+    ("default_tool", "AI tool package"),
+    ("default_user", "Username"),
+    ("default_password", "Password"),
+    ("default_packages", "Extra packages"),
+    ("vm_dir", "VM folder"),
+    ("extract_cmd_global", "Extract command"),
+    ("iso_dir", "ISO folder"),
+];
+
+/// Initial values used when nothing is stored in the registry.
+pub const INITIAL_DISK: &str = "10";
+pub const INITIAL_RAM: &str = "4";
+pub const INITIAL_USER: &str = "sibox";
+pub const INITIAL_PASSWORD: &str = "";
+
+/// Built-in extract command; `$SRC`, `$OUT`, `$IMAGE_NAME` and
+/// `$EXTRACT_PATH` are exported in the appliance.
+pub const DEFAULT_EXTRACT_COMMAND: &str = r#"cp -a "$SRC" "$OUT"/"#;
+
+/// AI coding CLI options, filtered by what actually exists in pacman/AUR.
+pub const TOOL_CANDIDATES: [(&str, &str); 10] = [
+    ("opencode", "opencode"),
+    ("Claude Code", "claude-code"),
+    ("Kilo CLI", "kilo-cli"),
+    ("Aider", "aider-chat"),
+    ("Cline", "cline"),
+    ("Goose", "goose-cli"),
+    ("Crush", "crush-bin"),
+    ("Pi", "pi"),
+    ("Codex CLI", "codex-cli"),
+    ("Gemini/Antigravity CLI", "gemini-cli"),
+];
+
+#[derive(Clone, Debug)]
+pub struct ToolOption {
+    pub label: &'static str,
+    pub package: String,
+    pub source: packages::Source,
+}
+
+/// Where a new profile copies its values from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfileSeed {
+    Generic,
+    Profile(i64),
+    Empty,
+}
+
+/// Pending "that name already exists" answer for a new profile.
+#[derive(Clone, Debug)]
+pub struct ProfileConflict {
+    pub name: String,
+    pub existing: i64,
+    pub seed: ProfileSeed,
+}
+
+/// Install stages, in order; the installer output is mapped onto these.
+pub const STAGES: [&str; 8] = [
+    "Creating the disk image",
+    "Preparing the Arch ISO",
+    "Booting the installer",
+    "Partitioning the disk",
+    "Installing the base system",
+    "Configuring the system",
+    "Installing opencode",
+    "Finishing up",
+];
+
+/// Expand stages, in order; mapped from the expand script output.
+pub const EXPAND_STAGES: [&str; 6] = [
+    "Growing the disk image",
+    "Preparing the Arch ISO",
+    "Booting the appliance",
+    "Resizing the partition",
+    "Growing the filesystem",
+    "Finishing up",
+];
+
+/// Connectivity-edit stages, in order.
+pub const EDIT_NET_STAGES: [&str; 4] = [
+    "Preparing the Arch ISO",
+    "Booting the appliance",
+    "Updating the firewall",
+    "Finishing up",
+];
+
+/// Extract stages, in order.
+pub const EXTRACT_STAGES: [&str; 5] = [
+    "Preparing the Arch ISO",
+    "Booting the appliance",
+    "Mounting the disk",
+    "Copying files",
+    "Finishing up",
+];
+
+/// ISO update stages, in order.
+pub const UPDATE_STAGES: [&str; 3] = [
+    "Downloading the new Arch ISO",
+    "Swapping in the new ISO",
+    "Finishing up",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Job {
+    Install,
+    Expand,
+    EditNet,
+    Extract,
+    Inject,
+    UpdateIso,
+}
+
+impl Job {
+    pub fn script(self) -> &'static str {
+        match self {
+            Job::Install => "install-vm.sh",
+            Job::Expand => "expand-vm.sh",
+            Job::EditNet => "edit-net-vm.sh",
+            Job::Extract => "extract-vm.sh",
+            Job::Inject => "inject-vm.sh",
+            Job::UpdateIso => "update-iso.sh",
+        }
+    }
+
+    pub fn stages(self) -> &'static [&'static str] {
+        match self {
+            Job::Install => &STAGES,
+            Job::Expand => &EXPAND_STAGES,
+            Job::EditNet => &EDIT_NET_STAGES,
+            Job::Extract | Job::Inject => &EXTRACT_STAGES,
+            Job::UpdateIso => &UPDATE_STAGES,
+        }
+    }
+
+    pub fn success_title(self) -> &'static str {
+        match self {
+            Job::Install => "VM created successfully!",
+            Job::Expand => "VM expanded successfully!",
+            Job::EditNet => "Connectivity updated!",
+            Job::Extract => "Files extracted!",
+            Job::Inject => "Files injected!",
+            Job::UpdateIso => "Arch ISO updated!",
+        }
+    }
+}
+
+pub enum InstallMsg {
+    Line(String),
+    Done(Result<(), String>),
+}
+
+pub struct InstallState {
+    pub job: Job,
+    pub current: usize,
+    pub log: Vec<String>,
+    pub rx: Receiver<InstallMsg>,
+    pub result: Option<Result<(), String>>,
+}
+
+impl InstallState {
+    /// Spawn the job's script in `dir` and stream its output back.
+    pub fn start(dir: &Path, job: Job) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let dir = dir.to_path_buf();
+
+        thread::spawn(move || {
+            let child = Command::new("bash")
+                .arg("-c")
+                .arg(format!("exec bash {} 2>&1", job.script()))
+                .current_dir(&dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn();
+
+            let mut child = match child {
+                Ok(child) => child,
+                Err(err) => {
+                    let _ = tx.send(InstallMsg::Done(Err(err.to_string())));
+                    return;
+                }
+            };
+
+            let stdout = child.stdout.take().expect("piped stdout");
+            let line_tx = tx.clone();
+            let reader = thread::spawn(move || {
+                use std::io::BufRead;
+                let reader = std::io::BufReader::new(stdout);
+                for line in reader.lines().map_while(Result::ok) {
+                    let _ = line_tx.send(InstallMsg::Line(line));
+                }
+            });
+
+            let status = child.wait();
+            let _ = reader.join();
+
+            let result = match status {
+                Ok(status) if status.success() => Ok(()),
+                Ok(status) => Err(format!("installer exited with {status}")),
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(InstallMsg::Done(result));
+        });
+
+        Self {
+            job,
+            current: 0,
+            log: Vec::new(),
+            rx,
+            result: None,
+        }
+    }
+}
+
+/// Map one line of a job's output onto a stage index.
+pub fn stage_for_line(job: Job, line: &str) -> Option<usize> {
+    let line = line.to_ascii_lowercase();
+    let stage = match job {
+        Job::Install => {
+            if line.contains(">> creating") {
+                0
+            } else if line.contains(">> downloading") || line.contains(">> extracting kernel") {
+                1
+            } else if line.contains(">> booting the installer") {
+                2
+            } else if line.contains("### [guest] partition") {
+                3
+            } else if line.contains("### [guest] pacstrap") {
+                4
+            } else if line.contains("### [guest] target setup") {
+                5
+            } else if line.contains("### [target] opencode") {
+                6
+            } else {
+                return None;
+            }
+        }
+        Job::Expand => {
+            if line.contains(">> growing") {
+                0
+            } else if line.contains(">> downloading") || line.contains(">> extracting kernel") {
+                1
+            } else if line.contains(">> booting the appliance") {
+                2
+            } else if line.contains("### [guest] partition") {
+                3
+            } else if line.contains("### [guest] filesystem") {
+                4
+            } else {
+                return None;
+            }
+        }
+        Job::EditNet => {
+            if line.contains(">> downloading") || line.contains(">> extracting kernel") {
+                0
+            } else if line.contains(">> booting the appliance") {
+                1
+            } else if line.contains("### [guest] firewall") {
+                2
+            } else {
+                return None;
+            }
+        }
+        Job::Extract | Job::Inject => {
+            if line.contains(">> downloading") || line.contains(">> extracting kernel") {
+                0
+            } else if line.contains(">> booting the appliance") {
+                1
+            } else if line.contains("### [guest] mount") {
+                2
+            } else if line.contains("### [guest] copy") {
+                3
+            } else {
+                return None;
+            }
+        }
+        Job::UpdateIso => {
+            if line.contains(">> downloading") {
+                0
+            } else if line.contains(">> swapping") {
+                1
+            } else {
+                return None;
+            }
+        }
+    };
+    Some(stage)
+}
+
+/// Strip ANSI escapes, carriage-return rewrites and control characters;
+/// clamp the length so a runaway progress line cannot flood the log.
+pub fn sanitize(line: &str) -> String {
+    // pacman rewrites the same line with \r; keep only the final state
+    let line = line.rsplit('\r').next().unwrap_or(line);
+
+    let mut out = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for n in chars.by_ref() {
+                        if ('@'..='~').contains(&n) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(n) = chars.next() {
+                        if n == '\x07' {
+                            break;
+                        }
+                        if n == '\x1b' {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            },
+            '\r' | '\n' => {}
+            c if (c as u32) < 0x20 && c != '\t' => {}
+            c => out.push(c),
+        }
+    }
+    if out.chars().count() > 300 {
+        out = out.chars().take(300).collect();
+    }
+    out
+}
+
+pub struct App {
+    pub step: Step,
+    pub start_index: usize,
+    pub edit_index: usize,
+    pub list_index: usize,
+    pub menu_index: usize,
+    pub confirm_remove: Option<i64>,
+    pub vms: Vec<registry::VmRecord>,
+    pub registry: Option<registry::Registry>,
+    pub import_input: String,
+    pub relink_input: String,
+    pub vm_dir: PathBuf,
+    /// where the Arch ISO is kept
+    pub iso_dir: PathBuf,
+    /// result of the last "check for updates" run
+    pub pacman_updates: Vec<String>,
+    pub pacman_updates_error: Option<String>,
+    pub iso_local_date: Option<String>,
+    pub iso_latest_date: Option<String>,
+    pub iso_check_error: Option<String>,
+    /// old ISO waiting for the remove/keep answer (after a boot)
+    pub iso_removal_prompt: Option<PathBuf>,
+    /// ISO that the running update job will swap out
+    pub pending_iso_old: Option<PathBuf>,
+    pub extract_path: String,
+    pub extract_dest: String,
+    pub extract_command: String,
+    pub extract_command_input: String,
+    pub inject_input: String,
+    pub inject_items: Vec<InjectItem>,
+    pub inject_checked_for: String,
+    pub inject_dest: String,
+    pub extractions: Vec<registry::Extraction>,
+    pub extract_index: usize,
+    /// true = typing goes to the path input, false = history list focused
+    pub extract_input_focus: bool,
+    /// last lines of a failed extraction, kept for the path screen
+    pub extract_tail: Vec<String>,
+    /// set when the extraction would overwrite this destination path
+    pub extract_overwrite: Option<String>,
+    pub completions: Vec<String>,
+    pub completion_index: usize,
+    pub vim_mode: bool,
+    pub banner: bool,
+    pub theme_index: usize,
+    pub theme_saved: usize,
+    /// launch script the main loop should run, if any
+    pub pending_run: Option<PathBuf>,
+    pub scripts: Vec<String>,
+    pub script_cursor: usize,
+    pub settings_index: usize,
+    pub defaults_index: usize,
+    /// profile whose defaults are being edited (None = Generic Default)
+    pub defaults_profile: Option<i64>,
+    pub profiles: Vec<registry::ProfileRecord>,
+    /// cursor in the Profiles menu (0 = Generic Default)
+    pub profile_index: usize,
+    /// cursor in the Profile step of the New VM wizard (0 = Generic Default)
+    pub profile_select_index: usize,
+    pub profile_name_input: String,
+    pub profile_seed: ProfileSeed,
+    pub profile_conflict: Option<ProfileConflict>,
+    pub confirm_profile_remove: Option<i64>,
+    /// profile the running New VM wizard pre-fills from
+    pub wizard_profile: Option<i64>,
+    /// profile used the last time, pre-selected in the wizard
+    pub last_profile: Option<i64>,
+    pub default_edit_input: String,
+    pub default_edit_masked: bool,
+    pub found_vm: Option<(PathBuf, u64)>,
+    pub expand_input: String,
+    pub disk_input: String,
+    pub disk_gib: Option<u64>,
+    pub memory_input: String,
+    pub memory_gib: Option<u64>,
+    pub net_index: usize,
+    pub usb_devices: Vec<UsbDevice>,
+    pub usb_selected: Vec<bool>,
+    pub usb_cursor: usize,
+    pub want_usb: bool,
+    pub username: TextInput,
+    pub password: TextInput,
+    pub root_password: TextInput,
+    pub autologin: bool,
+    /// installing GUI tooling (weston + mesa)
+    pub gui: bool,
+    pub account_field: usize,
+    pub packages_input: String,
+    pub packages: Vec<packages::PackageCheck>,
+    pub tools: Vec<ToolOption>,
+    pub tool_index: usize,
+    pub editor_index: usize,
+    pub script_name: String,
+    /// suggested name shown (dim) while the input is empty
+    pub default_script: String,
+    pub nickname_input: String,
+    pub show_password: bool,
+    pub show_root_password: bool,
+    /// Click targets of the password eye toggles, set while drawing.
+    pub eye_hits: [Option<Rect>; 2],
+    pub error: Option<String>,
+    pub notice: Option<String>,
+    pub generated: Option<Vec<PathBuf>>,
+    pub install: Option<InstallState>,
+    pub quit: bool,
+}
+
+impl App {
+    pub fn new(usb_devices: Vec<UsbDevice>) -> Self {
+        Self::with_registry(usb_devices, registry::Registry::open().ok())
+    }
+
+    /// Build an app around a given registry (a temp database in tests).
+    fn with_registry(usb_devices: Vec<UsbDevice>, registry: Option<registry::Registry>) -> Self {
+        let usb_selected = vec![false; usb_devices.len()];
+        let vim_mode = registry.as_ref().map(|r| r.vim_mode()).unwrap_or(false);
+        let banner = registry
+            .as_ref()
+            .and_then(|r| r.setting("banner"))
+            .map(|value| value != "0")
+            .unwrap_or(true);
+        let vm_dir = registry
+            .as_ref()
+            .and_then(|registry| registry.setting("vm_dir"))
+            .map(PathBuf::from)
+            .unwrap_or_else(default_vm_dir);
+        let theme_index = registry
+            .as_ref()
+            .and_then(|r| r.setting("theme"))
+            .and_then(|name| theme::index_of(&name))
+            .unwrap_or(0);
+        theme::set_theme(theme::THEMES[theme_index]);
+        let vms = registry
+            .as_ref()
+            .and_then(|r| r.vms().ok())
+            .unwrap_or_default();
+        let profiles = registry
+            .as_ref()
+            .and_then(|r| r.profiles().ok())
+            .unwrap_or_default();
+        let last_profile = registry
+            .as_ref()
+            .and_then(|r| r.setting("last_profile"))
+            .and_then(|value| value.parse::<i64>().ok())
+            .filter(|id| profiles.iter().any(|profile| profile.id == *id));
+        let get = |key: &str| registry.as_ref().and_then(|registry| registry.setting(key));
+        let disk_input = get("default_disk").unwrap_or_else(|| INITIAL_DISK.to_string());
+        let memory_input = get("default_ram").unwrap_or_else(|| INITIAL_RAM.to_string());
+        let username = get("default_user").unwrap_or_else(|| INITIAL_USER.to_string());
+        let password = get("default_password").unwrap_or_else(|| INITIAL_PASSWORD.to_string());
+        let packages_input = get("default_packages").unwrap_or_default();
+        let iso_dir = registry
+            .as_ref()
+            .and_then(|registry| registry.iso_dir())
+            .unwrap_or_else(generate::default_iso_dir);
+        Self {
+            step: Step::Start,
+            start_index: 0,
+            edit_index: 0,
+            list_index: 0,
+            menu_index: 0,
+            confirm_remove: None,
+            vms,
+            registry,
+            import_input: String::new(),
+            relink_input: String::new(),
+            vm_dir,
+            iso_dir,
+            pacman_updates: Vec::new(),
+            pacman_updates_error: None,
+            iso_local_date: None,
+            iso_latest_date: None,
+            iso_check_error: None,
+            iso_removal_prompt: None,
+            pending_iso_old: None,
+            extract_path: "/home".to_string(),
+            extract_dest: "extracted".to_string(),
+            extract_command: DEFAULT_EXTRACT_COMMAND.to_string(),
+            extract_command_input: String::new(),
+            inject_input: String::new(),
+            inject_items: Vec::new(),
+            inject_checked_for: String::new(),
+            inject_dest: String::new(),
+            extractions: Vec::new(),
+            extract_index: 0,
+            extract_input_focus: true,
+            extract_tail: Vec::new(),
+            extract_overwrite: None,
+            completions: Vec::new(),
+            completion_index: 0,
+            vim_mode,
+            banner,
+            theme_index,
+            theme_saved: theme_index,
+            pending_run: None,
+            scripts: Vec::new(),
+            script_cursor: 0,
+            settings_index: 0,
+            defaults_index: 0,
+            defaults_profile: None,
+            profiles,
+            profile_index: 0,
+            profile_select_index: 0,
+            profile_name_input: String::new(),
+            profile_seed: ProfileSeed::Generic,
+            profile_conflict: None,
+            confirm_profile_remove: None,
+            wizard_profile: None,
+            last_profile,
+            default_edit_input: String::new(),
+            default_edit_masked: false,
+            found_vm: disk::find_vm(&cwd()),
+            expand_input: String::new(),
+            disk_input,
+            disk_gib: None,
+            memory_input,
+            memory_gib: None,
+            net_index: 1, // Internet only
+            usb_devices,
+            usb_selected,
+            usb_cursor: 0,
+            want_usb: false,
+            username: TextInput::new(&username),
+            password: TextInput::new(&password),
+            root_password: TextInput::new(&password),
+            autologin: true,
+            gui: false,
+            account_field: 0,
+            packages_input,
+            packages: Vec::new(),
+            tools: Vec::new(),
+            tool_index: 0,
+            editor_index: 1, // vim
+            script_name: String::new(),
+            default_script: String::new(),
+            nickname_input: String::new(),
+            show_password: false,
+            show_root_password: false,
+            eye_hits: [None, None],
+            error: None,
+            notice: None,
+            generated: None,
+            install: None,
+            quit: false,
+        }
+    }
+
+    pub fn net_mode(&self) -> NetMode {
+        NetMode::ALL[self.net_index]
+    }
+
+    pub fn selected_usbs(&self) -> Vec<&UsbDevice> {
+        self.usb_devices
+            .iter()
+            .zip(&self.usb_selected)
+            .filter(|(_, selected)| **selected)
+            .map(|(device, _)| device)
+            .collect()
+    }
+
+    pub fn selected_usb_count(&self) -> usize {
+        self.usb_selected.iter().filter(|selected| **selected).count()
+    }
+
+    /// Drain installer messages; switch to the Done screen when it exits.
+    pub fn poll_install(&mut self) {
+        let mut done = false;
+        let mut finished_job = None;
+        let mut success = false;
+        if let Some(state) = self.install.as_mut() {
+            while let Ok(msg) = state.rx.try_recv() {
+                match msg {
+                    InstallMsg::Line(line) => {
+                        if let Some(stage) = stage_for_line(state.job, &line) {
+                            if stage > state.current {
+                                state.current = stage;
+                            }
+                        }
+                        let line = sanitize(&line);
+                        if !line.is_empty() {
+                            state.log.push(line);
+                            if state.log.len() > 2000 {
+                                state.log.remove(0);
+                            }
+                        }
+                    }
+                    InstallMsg::Done(result) => {
+                        success = result.is_ok();
+                        if success {
+                            state.current = state.job.stages().len() - 1;
+                        }
+                        finished_job = Some(state.job);
+                        state.result = Some(result);
+                        done = true;
+                    }
+                }
+            }
+        }
+        if done {
+            let extract_failed = finished_job == Some(Job::Extract) && !success;
+            if finished_job == Some(Job::Extract) {
+                if let Some(registry) = &self.registry {
+                    let vm_path = self
+                        .found_vm
+                        .as_ref()
+                        .map(|(path, _)| path.clone())
+                        .unwrap_or_default();
+                    let _ = registry.add_extraction(
+                        &vm_path,
+                        &self.extract_path,
+                        &self.extract_dest,
+                        success,
+                    );
+                }
+            }
+            if extract_failed {
+                // stay in the app so the path can be changed and retried
+                self.extract_tail = self
+                    .install
+                    .as_ref()
+                    .map(|state| state.log.iter().rev().take(6).rev().cloned().collect())
+                    .unwrap_or_default();
+                self.reload_extractions();
+                self.extract_index = 0;
+                self.extract_input_focus = true;
+                self.error = Some(format!(
+                    "Could not extract at {}. Ask AI to extract it - this application cannot do it at this point.",
+                    self.extract_path
+                ));
+                self.step = Step::ExtractPath;
+                return;
+            }
+            self.step = Step::Done;
+            if success {
+                match finished_job {
+                    Some(Job::Expand) => self.found_vm = disk::find_vm(&cwd()),
+                    Some(Job::Install) => {
+                        if let Some(registry) = &self.registry {
+                            let name = if self.nickname_input.trim().is_empty() {
+                                self.script_name.trim_end_matches(".sh").to_string()
+                            } else {
+                                self.nickname_input.trim().to_string()
+                            };
+                            let path = self.vm_dir.join(generate::DISK);
+                            let path = path.canonicalize().unwrap_or(path);
+                            let _ = registry.add_vm(&name, &path);
+                        }
+                        self.refresh_vms();
+                    }
+                    _ => {}
+                }
+
+                // the ISO was swapped: remember the old one until the user
+                // answers the remove prompt after the next appliance boot
+                if finished_job != Some(Job::UpdateIso) {
+                    if let Some(old) = self.registry.as_ref().and_then(|r| r.iso_old()) {
+                        self.iso_removal_prompt = Some(old);
+                    }
+                }
+            }
+            if finished_job == Some(Job::UpdateIso) {
+                let old = self.pending_iso_old.take();
+                if let (Some(old), Some(registry)) = (old, &self.registry) {
+                    if old.is_file() {
+                        let _ = registry.set_iso_old(Some(&old));
+                    }
+                }
+                self.iso_local_date =
+                    self.local_iso().and_then(|path| generate::iso_build_date(&path));
+            }
+        }
+    }
+
+    /// Click on one of the password eye toggles.
+    pub fn handle_mouse(&mut self, column: u16, row: u16) {
+        if self.step != Step::Account {
+            return;
+        }
+        let clicked = self.eye_hits.iter().position(|hit| {
+            hit.map(|rect| rect.contains(Position::new(column, row)))
+                .unwrap_or(false)
+        });
+        if let Some(index) = clicked {
+            if index == 0 {
+                self.show_password = !self.show_password;
+            } else {
+                self.show_root_password = !self.show_root_password;
+            }
+            self.focus_field(index + 1);
+        }
+    }
+
+    fn credentials_error(&self) -> Option<(usize, String)> {
+        let name = &self.username.value;
+        let valid_name = !name.is_empty()
+            && name != "root"
+            && !name.starts_with('-')
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        if !valid_name {
+            return Some((
+                0,
+                "Username: letters, digits, _ or - only (and not root).".into(),
+            ));
+        }
+        if self.password.value.is_empty() {
+            return Some((1, "User password cannot be empty.".into()));
+        }
+        if self.root_password.value.is_empty() {
+            return Some((2, "Root password cannot be empty.".into()));
+        }
+        None
+    }
+
+    fn account_input(&self) -> Option<&TextInput> {
+        match self.account_field {
+            0 => Some(&self.username),
+            1 => Some(&self.password),
+            2 => Some(&self.root_password),
+            _ => None,
+        }
+    }
+
+    fn account_input_mut(&mut self) -> Option<&mut TextInput> {
+        match self.account_field {
+            0 => Some(&mut self.username),
+            1 => Some(&mut self.password),
+            2 => Some(&mut self.root_password),
+            _ => None,
+        }
+    }
+
+    /// Mode shown in the footer while in vim mode.
+    pub fn current_mode(&self) -> Mode {
+        match self.step {
+            Step::Account => self
+                .account_input()
+                .map(|input| input.mode)
+                .unwrap_or(Mode::Normal),
+            Step::DiskSize
+            | Step::RamSize
+            | Step::ExpandSize
+            | Step::Packages
+            | Step::FileName
+            | Step::ProfileName
+            | Step::ImportPath
+            | Step::ExtractPath
+            | Step::ExtractDest => Mode::Insert,
+            _ => Mode::Normal,
+        }
+    }
+
+    fn write_scripts(&self, out: &Path) -> Result<Vec<PathBuf>, String> {
+        let options = generate::Options {
+            disk_gib: self.disk_gib.unwrap_or(10),
+            memory_gib: self.memory_gib.unwrap_or(4),
+            net: self.net_mode(),
+            username: self.username.value.clone(),
+            password: self.password.value.clone(),
+            root_password: self.root_password.value.clone(),
+            autologin: self.autologin,
+            gui: self.gui,
+            editor: Editor::ALL[self.editor_index],
+            packages: self.packages.clone(),
+            script_name: self.script_name.clone(),
+            tool: self.tools.get(self.tool_index).map(|tool| packages::PackageCheck {
+                name: tool.package.clone(),
+                source: tool.source,
+            }),
+            iso_dir: self.iso_dir.clone(),
+        };
+        let selected = self.selected_usbs();
+        generate::generate(&options, &selected, out)
+            .map_err(|err| format!("failed to write scripts: {err}"))
+    }
+
+    /// Boot the selected VM with its launch script.
+    fn boot_selected(&mut self) {
+        let Some((path, _)) = self.found_vm.clone() else {
+            self.error = Some("No VM selected.".into());
+            return;
+        };
+        let dir = path.parent().map(Path::to_path_buf).unwrap_or_else(cwd);
+        let config = generate::read_run_config(&dir);
+        let Some(name) = config.script else {
+            self.error = Some(
+                "No launch script connected - use Edit -> Connect a launch script.".into(),
+            );
+            return;
+        };
+        self.error = None;
+        self.pending_run = Some(dir.join(name));
+    }
+
+    /// Called by the main loop after the VM process exits.
+    pub fn set_run_finished(&mut self, status: std::io::Result<std::process::ExitStatus>) {
+        match status {
+            Ok(status) if status.success() => self.error = None,
+            Ok(status) => self.error = Some(format!("VM exited with {status}")),
+            Err(err) => self.error = Some(format!("failed to run the VM: {err}")),
+        }
+        self.refresh_vms();
+    }
+
+    fn refresh_vms(&mut self) {
+        self.vms = self
+            .registry
+            .as_ref()
+            .and_then(|registry| registry.vms().ok())
+            .unwrap_or_default();
+        let total = self.vms.len() + 1;
+        if self.list_index >= total {
+            self.list_index = total - 1;
+        }
+    }
+
+    fn open_selected_vm(&mut self) {
+        if self.list_index < self.vms.len() {
+            let record = self.vms[self.list_index].clone();
+            if record.exists() {
+                if let Some(dir) = record.path.parent() {
+                    let _ = std::env::set_current_dir(dir);
+                }
+                let size = disk::qcow2_virtual_size(&record.path).unwrap_or(0);
+                self.found_vm = Some((record.path, size));
+                self.menu_index = 0;
+                self.step = Step::VmMenu;
+            } else {
+                self.confirm_remove = Some(record.id);
+            }
+        } else {
+            self.import_input.clear();
+            self.error = None;
+            self.step = Step::ImportPath;
+            self.refresh_completions();
+        }
+    }
+
+    /// Value of a default key for the running New VM wizard.
+    fn profile_value(&self, key: &str) -> Option<String> {
+        let registry = self.registry.as_ref()?;
+        match self.wizard_profile {
+            Some(id) => registry.profile_setting(id, key),
+            None => registry.setting(key),
+        }
+    }
+
+    /// Re-fill the wizard fields from the profile chosen for this VM.
+    fn apply_profile_to_wizard(&mut self) {
+        self.disk_input = self
+            .profile_value("default_disk")
+            .unwrap_or_else(|| INITIAL_DISK.to_string());
+        self.memory_input = self
+            .profile_value("default_ram")
+            .unwrap_or_else(|| INITIAL_RAM.to_string());
+        let username = self
+            .profile_value("default_user")
+            .unwrap_or_else(|| INITIAL_USER.to_string());
+        self.username = TextInput::new(&username);
+        let password = self
+            .profile_value("default_password")
+            .unwrap_or_else(|| INITIAL_PASSWORD.to_string());
+        self.password = TextInput::new(&password);
+        self.root_password = TextInput::new(&password);
+        self.packages_input = self.profile_value("default_packages").unwrap_or_default();
+        self.vm_dir = self
+            .profile_value("vm_dir")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(default_vm_dir);
+        self.iso_dir = self
+            .profile_value("iso_dir")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(generate::default_iso_dir);
+        self.extract_command = self
+            .profile_value("extract_cmd_global")
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| DEFAULT_EXTRACT_COMMAND.to_string());
+    }
+
+    fn reset_defaults(&mut self) {
+        if let Some(registry) = &self.registry {
+            match self.defaults_profile {
+                Some(id) => {
+                    let _ = registry.clear_profile_settings(id);
+                }
+                None => {
+                    for (key, _) in DEFAULT_KEYS {
+                        let _ = registry.remove_setting(key);
+                    }
+                }
+            }
+        }
+        if self.defaults_profile == self.wizard_profile {
+            self.apply_profile_to_wizard();
+        }
+    }
+
+    pub fn default_value(&self, index: usize) -> String {
+        let key = DEFAULT_KEYS[index].0;
+        let registry = match &self.registry {
+            Some(registry) => registry,
+            None => return String::new(),
+        };
+        match self.defaults_profile {
+            Some(id) => registry.profile_setting(id, key).unwrap_or_default(),
+            None => registry.setting(key).unwrap_or_default(),
+        }
+    }
+
+    fn store_default(&self, index: usize, value: &str) {
+        let Some(registry) = &self.registry else {
+            return;
+        };
+        let key = DEFAULT_KEYS[index].0;
+        match self.defaults_profile {
+            Some(id) => {
+                let _ = registry.set_profile_setting(id, key, value);
+            }
+            None => {
+                let _ = registry.set_setting(key, value);
+            }
+        }
+    }
+
+    /// Heading of the Defaults editor for the profile being edited.
+    pub fn defaults_scope_name(&self) -> String {
+        match self.defaults_profile {
+            Some(id) => self
+                .profile_name(id)
+                .unwrap_or_else(|| "Profile".to_string()),
+            None => profiles::GENERIC_NAME.to_string(),
+        }
+    }
+
+    pub fn profile_name(&self, id: i64) -> Option<String> {
+        self.profiles
+            .iter()
+            .find(|profile| profile.id == id)
+            .map(|profile| profile.name.clone())
+    }
+
+    fn refresh_profiles(&mut self) {
+        self.profiles = self
+            .registry
+            .as_ref()
+            .and_then(|registry| registry.profiles().ok())
+            .unwrap_or_default();
+        let menu_len = self.profiles_menu_len();
+        if self.profile_index >= menu_len {
+            self.profile_index = menu_len - 1;
+        }
+        if self.profile_select_index >= self.profiles.len() + 1 {
+            self.profile_select_index = 0;
+        }
+        let ids: Vec<i64> = self.profiles.iter().map(|profile| profile.id).collect();
+        if self.defaults_profile.is_some_and(|id| !ids.contains(&id)) {
+            self.defaults_profile = None;
+        }
+        if self.wizard_profile.is_some_and(|id| !ids.contains(&id)) {
+            self.wizard_profile = None;
+        }
+        if self.last_profile.is_some_and(|id| !ids.contains(&id)) {
+            self.last_profile = None;
+        }
+    }
+
+    /// Generic Default, every profile, then New profile, Restore presets and Back.
+    fn profiles_menu_len(&self) -> usize {
+        self.profiles.len() + 4
+    }
+
+    /// Add the language presets the first time the app runs.
+    pub fn ensure_presets(&mut self) {
+        let Some(registry) = &self.registry else {
+            return;
+        };
+        if registry.setting("profiles_seeded").is_some() {
+            return;
+        }
+        restore_presets(registry);
+        let _ = registry.set_setting("profiles_seeded", "1");
+        self.refresh_profiles();
+    }
+
+    fn restore_presets(&mut self) {
+        if let Some(registry) = &self.registry {
+            let added = restore_presets(registry);
+            self.notice = Some(format!("{added} language preset(s) restored."));
+        }
+        self.refresh_profiles();
+    }
+
+    /// Copy a seed into a profile, replacing its stored values.
+    fn seed_profile(&self, id: i64, seed: ProfileSeed) {
+        let Some(registry) = &self.registry else {
+            return;
+        };
+        let from = match seed {
+            ProfileSeed::Empty => {
+                let _ = registry.clear_profile_settings(id);
+                return;
+            }
+            ProfileSeed::Generic => None,
+            ProfileSeed::Profile(source) => Some(source),
+        };
+        if from == Some(id) {
+            // copying a profile onto itself would wipe it
+            return;
+        }
+        let keys: Vec<&str> = DEFAULT_KEYS.iter().map(|(key, _)| *key).collect();
+        let _ = registry.copy_settings_to_profile(from, id, &keys);
+    }
+
+    fn create_profile(&mut self, name: &str, seed: ProfileSeed) {
+        let Some(registry) = &self.registry else {
+            return;
+        };
+        let id = match registry.add_profile(name) {
+            Ok(id) => id,
+            Err(err) => {
+                self.error = Some(format!("failed to save profile: {err}"));
+                return;
+            }
+        };
+        self.seed_profile(id, seed);
+        self.refresh_profiles();
+        self.error = None;
+        self.defaults_profile = Some(id);
+        self.defaults_index = 0;
+        self.step = Step::Defaults;
+    }
+
+    fn start_new_vm(&mut self) {
+        self.error = None;
+        if self.profiles.is_empty() {
+            self.wizard_profile = None;
+            self.apply_profile_to_wizard();
+            self.step = Step::DiskSize;
+            return;
+        }
+        self.profile_select_index = self
+            .last_profile
+            .and_then(|id| self.profiles.iter().position(|profile| profile.id == id))
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        self.step = Step::ProfileSelect;
+    }
+
+    fn choose_profile(&mut self, index: usize) {
+        self.wizard_profile = if index == 0 {
+            None
+        } else {
+            self.profiles.get(index - 1).map(|profile| profile.id)
+        };
+        if let Some(registry) = &self.registry {
+            match self.wizard_profile {
+                Some(id) => {
+                    let _ = registry.set_setting("last_profile", &id.to_string());
+                }
+                None => {
+                    let _ = registry.remove_setting("last_profile");
+                }
+            }
+        }
+        self.last_profile = self.wizard_profile;
+        self.apply_profile_to_wizard();
+        self.step = Step::DiskSize;
+    }
+
+    fn open_profile_defaults(&mut self, index: usize) {
+        self.defaults_profile = if index == 0 {
+            None
+        } else {
+            self.profiles.get(index - 1).map(|profile| profile.id)
+        };
+        self.defaults_index = 0;
+        self.error = None;
+        self.notice = None;
+        self.step = Step::Defaults;
+    }
+
+    fn seed_options(&self) -> Vec<ProfileSeed> {
+        let mut options = vec![ProfileSeed::Generic];
+        options.extend(
+            self.profiles
+                .iter()
+                .map(|profile| ProfileSeed::Profile(profile.id)),
+        );
+        options.push(ProfileSeed::Empty);
+        options
+    }
+
+    pub fn seed_label(&self) -> String {
+        match self.profile_seed {
+            ProfileSeed::Generic => profiles::GENERIC_NAME.to_string(),
+            ProfileSeed::Profile(id) => self
+                .profile_name(id)
+                .unwrap_or_else(|| "Profile".to_string()),
+            ProfileSeed::Empty => "Empty (app defaults)".to_string(),
+        }
+    }
+
+    fn cycle_seed(&mut self, forward: bool) {
+        let options = self.seed_options();
+        let current = options
+            .iter()
+            .position(|option| *option == self.profile_seed)
+            .unwrap_or(0);
+        let next = if forward {
+            (current + 1) % options.len()
+        } else {
+            (current + options.len() - 1) % options.len()
+        };
+        self.profile_seed = options[next];
+    }
+
+    fn submit_profile_name(&mut self) {
+        let name = self.profile_name_input.trim().to_string();
+        if name.is_empty() {
+            self.error = Some("Enter a profile name.".into());
+            return;
+        }
+        if profiles::is_reserved(&name) {
+            self.error = Some(format!("\"{}\" is reserved.", profiles::GENERIC_NAME));
+            return;
+        }
+        if let Some(existing) = self
+            .registry
+            .as_ref()
+            .and_then(|registry| registry.profile_id_by_name(&name))
+        {
+            self.profile_conflict = Some(ProfileConflict {
+                name,
+                existing,
+                seed: self.profile_seed,
+            });
+            self.error = None;
+            self.step = Step::ProfileConflict;
+            return;
+        }
+        self.create_profile(&name, self.profile_seed);
+    }
+
+    /// Name the conflict prompt would use for "add a version".
+    pub fn conflict_version_name(&self) -> String {
+        match &self.profile_conflict {
+            Some(conflict) => {
+                let existing: Vec<String> =
+                    self.profiles.iter().map(|profile| profile.name.clone()).collect();
+                profiles::next_version_name(existing.iter().map(String::as_str), &conflict.name)
+            }
+            None => String::new(),
+        }
+    }
+
+    fn resolve_profile_conflict(&mut self, overwrite: bool) {
+        let Some(conflict) = self.profile_conflict.clone() else {
+            return;
+        };
+        if overwrite {
+            self.seed_profile(conflict.existing, conflict.seed);
+            self.refresh_profiles();
+            self.profile_conflict = None;
+            self.defaults_profile = Some(conflict.existing);
+            self.defaults_index = 0;
+            self.step = Step::Defaults;
+            return;
+        }
+        let name = self.conflict_version_name();
+        self.profile_conflict = None;
+        self.create_profile(&name, conflict.seed);
+    }
+
+    /// The ISO the appliance scripts would use (ISO folder first).
+    fn local_iso(&self) -> Option<PathBuf> {
+        [
+            self.iso_dir.join(generate::ISO_NAME),
+            cwd().join(generate::ISO_NAME),
+        ]
+        .into_iter()
+        .find(|path| path.is_file())
+    }
+
+    /// Move the ISO when its folder setting is saved.
+    fn move_iso_between(&mut self, from: &Path, to: &Path) {
+        if from == to {
+            return;
+        }
+        match generate::move_iso(from, to) {
+            Ok(Some(path)) => {
+                self.notice = Some(format!("Moved the Arch ISO to {}.", path.display()));
+                self.error = None;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                self.error = Some(format!("Could not move the Arch ISO: {err}"));
+                self.notice = None;
+            }
+        }
+    }
+
+    /// Run the package and ISO checks shown on the Updates screen.
+    fn refresh_updates(&mut self) {
+        match check_pacman_updates() {
+            Ok(names) => {
+                self.pacman_updates = names;
+                self.pacman_updates_error = None;
+            }
+            Err(err) => {
+                self.pacman_updates.clear();
+                self.pacman_updates_error = Some(err);
+            }
+        }
+
+        self.iso_local_date = self
+            .local_iso()
+            .and_then(|path| generate::iso_build_date(&path));
+        match fetch_latest_iso_date() {
+            Ok(date) => {
+                self.iso_latest_date = Some(date);
+                self.iso_check_error = None;
+            }
+            Err(err) => {
+                self.iso_latest_date = None;
+                self.iso_check_error = Some(err);
+            }
+        }
+    }
+
+    pub fn can_download_iso(&self) -> bool {
+        match &self.iso_latest_date {
+            Some(latest) => match &self.iso_local_date {
+                Some(local) => latest > local,
+                None => true,
+            },
+            None => false,
+        }
+    }
+
+    /// y on the removal prompt: delete the old ISO.
+    fn remove_old_iso(&mut self, old: &Path) {
+        let result = if old.exists() {
+            fs::remove_file(old)
+        } else {
+            Ok(())
+        };
+        match result {
+            Ok(()) => {
+                if let Some(registry) = &self.registry {
+                    let _ = registry.set_iso_old(None);
+                }
+                self.iso_removal_prompt = None;
+                self.notice = Some(format!("Removed the old ISO {}.", old.display()));
+                self.error = None;
+            }
+            Err(err) => {
+                self.error = Some(format!("Could not remove {}: {err}", old.display()));
+            }
+        }
+    }
+
+    /// n on the removal prompt: keep the file, but never use it again.
+    fn keep_old_iso(&mut self, old: &Path) {
+        if let Some(registry) = &self.registry {
+            let _ = registry.set_iso_old(None);
+        }
+        self.iso_removal_prompt = None;
+        self.notice = Some(format!(
+            "Kept {}. It will not be used again - delete it manually when you no longer need it.",
+            old.display()
+        ));
+        self.error = None;
+    }
+
+    /// Start the swap job: download as .new, then rename the old ISO.
+    fn start_iso_update(&mut self) {
+        if !self.can_download_iso() {
+            self.notice = Some(if self.iso_latest_date.is_none() {
+                "Could not determine the newest Arch ISO - press r to check again.".into()
+            } else {
+                "The Arch ISO is already up to date.".into()
+            });
+            return;
+        }
+        let target = self.iso_dir.join(generate::ISO_NAME);
+        if let Some(found) = self.local_iso() {
+            if found != target {
+                let from = found.parent().map(Path::to_path_buf).unwrap_or_else(cwd);
+                if let Err(err) = generate::move_iso(&from, &self.iso_dir) {
+                    self.error = Some(format!("Could not move the Arch ISO: {err}"));
+                    return;
+                }
+            }
+        }
+        let old = generate::old_iso_path(&self.iso_dir, &generate::today_stamp());
+        match generate::generate_update_iso(&self.iso_dir, &old) {
+            Ok(_) => {
+                self.pending_iso_old = Some(old);
+                self.error = None;
+                self.notice = None;
+                self.install = Some(InstallState::start(&self.iso_dir, Job::UpdateIso));
+                self.step = Step::Installing;
+            }
+            Err(err) => self.error = Some(format!("failed to write the update script: {err}")),
+        }
+    }
+
+    fn refresh_completions(&mut self) {
+        let input = match self.step {
+            Step::ImportPath => self.import_input.clone(),
+            Step::ExtractDest => self.extract_dest.clone(),
+            Step::InjectPaths => self.inject_completion_input(),
+            _ => {
+                self.completions.clear();
+                return;
+            }
+        };
+        self.completions = host_completions(&input, &cwd());
+        self.completion_index = 0;
+    }
+
+    /// What completion applies to in the inject input: the segment after the
+    /// last comma, or the current directory while that segment is empty.
+    fn inject_completion_input(&self) -> String {
+        let segment = self
+            .inject_input
+            .rsplit(',')
+            .next()
+            .unwrap_or("")
+            .trim_start();
+        if !segment.is_empty() {
+            return segment.to_string();
+        }
+        let mut dir = cwd().display().to_string();
+        if !dir.ends_with('/') {
+            dir.push('/');
+        }
+        dir
+    }
+
+    /// Split the inject input into the part before the last comma (comma
+    /// included) and the segment being typed.
+    fn inject_split(&self) -> (String, String) {
+        match self.inject_input.rfind(',') {
+            Some(index) => (
+                self.inject_input[..=index].to_string(),
+                self.inject_input[index + 1..].to_string(),
+            ),
+            None => (String::new(), self.inject_input.clone()),
+        }
+    }
+
+    fn accept_completion(&mut self) {
+        let Some(completion) = self.completions.get(self.completion_index).cloned() else {
+            return;
+        };
+        match self.step {
+            Step::ImportPath => {
+                self.import_input = completion;
+                self.refresh_completions();
+            }
+            Step::ExtractDest => {
+                self.extract_dest = completion;
+                self.refresh_completions();
+            }
+            Step::InjectPaths => {
+                let (head, _) = self.inject_split();
+                let separator = if head.is_empty() { "" } else { " " };
+                let next = format!("{head}{separator}{completion}");
+                // a finished file is followed by a comma so the next path
+                // can be typed straight away; folders keep completing
+                if completion.ends_with('/') {
+                    self.inject_input = next;
+                    self.refresh_completions();
+                } else {
+                    self.inject_input = format!("{next}, ");
+                    self.completions.clear();
+                }
+            }
+            _ => return,
+        }
+    }
+
+    fn import_vm(&mut self) {
+        let Some(path) = absolute_path(&self.import_input, &cwd()) else {
+            self.error = Some("Enter a path to a .qcow2 file.".into());
+            return;
+        };
+        if !path.is_file() {
+            self.error = Some(format!("File does not exist: {}", path.display()));
+            return;
+        }
+        if disk::qcow2_virtual_size(&path).is_none() {
+            self.error = Some(format!("Not a qcow2 image: {}", path.display()));
+            return;
+        }
+        let path = path.canonicalize().unwrap_or(path);
+        if let Some(registry) = &self.registry {
+            let name = path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().to_string())
+                .unwrap_or_else(|| "vm".to_string());
+            if let Err(err) = registry.add_vm(&name, &path) {
+                self.error = Some(format!("failed to add VM: {err}"));
+                return;
+            }
+        }
+        self.refresh_vms();
+        self.error = None;
+        self.step = Step::List;
+    }
+
+    fn toggle_banner(&mut self) {
+        self.banner = !self.banner;
+        if let Some(registry) = &self.registry {
+            let _ = registry.set_setting("banner", if self.banner { "1" } else { "0" });
+        }
+    }
+
+    fn toggle_vim_mode(&mut self) {
+        self.vim_mode = !self.vim_mode;
+        if let Some(registry) = &self.registry {
+            let _ = registry.set_vim_mode(self.vim_mode);
+        }
+    }
+
+    fn reload_extractions(&mut self) {
+        let vm_path = self
+            .found_vm
+            .as_ref()
+            .map(|(path, _)| path.clone())
+            .unwrap_or_default();
+        let mut entries = self
+            .registry
+            .as_ref()
+            .and_then(|registry| registry.extractions(&vm_path).ok())
+            .unwrap_or_default();
+        entries = dedupe_extractions(entries);
+        entries.reverse(); // newest last, closest to the input
+        self.extractions = entries;
+        if self.extractions.is_empty() {
+            self.extract_index = 0;
+        } else {
+            self.extract_index = self.extract_index.min(self.extractions.len() - 1);
+        }
+    }
+
+    fn load_extract_command(&mut self) {
+        let vm_path = self
+            .found_vm
+            .as_ref()
+            .map(|(path, _)| path.clone())
+            .unwrap_or_default();
+        let global = self
+            .registry
+            .as_ref()
+            .and_then(|registry| registry.setting("extract_cmd_global"));
+        let per_vm = self.registry.as_ref().and_then(|registry| {
+            registry.setting(&format!("extract_cmd:{}", vm_path.display()))
+        });
+        self.extract_command = per_vm
+            .or(global)
+            .unwrap_or_else(|| DEFAULT_EXTRACT_COMMAND.to_string());
+    }
+
+    fn extract_dest_path(&self) -> PathBuf {
+        let raw = self.extract_dest.trim();
+        if raw.is_empty() {
+            cwd().join("extracted")
+        } else if Path::new(raw).is_absolute() {
+            PathBuf::from(raw)
+        } else {
+            cwd().join(raw)
+        }
+    }
+
+    /// Enter on the destination screen: warn first if something would be
+    /// overwritten, otherwise start.
+    fn request_extract(&mut self) {
+        let base = Path::new(self.extract_path.trim_end_matches('/'))
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string());
+        if let Some(base) = base {
+            let target = self.extract_dest_path().join(&base);
+            if target.exists() {
+                self.extract_overwrite = Some(target.display().to_string());
+                return;
+            }
+        }
+        self.start_extract();
+    }
+
+    fn start_inject(&mut self) {
+        let items: Vec<String> = self
+            .inject_items
+            .iter()
+            .filter(|item| item.exists)
+            .map(|item| item.path.clone())
+            .collect();
+        if items.is_empty() {
+            self.error = Some("Nothing to inject.".into());
+            return;
+        }
+        let disk = self.vm_disk_name();
+        let out = cwd();
+        match generate::generate_inject(&disk, &items, &self.inject_dest, &self.iso_dir, &out) {
+            Ok(file) => {
+                self.generated = Some(vec![file]);
+                self.error = None;
+                self.install = Some(InstallState::start(&out, Job::Inject));
+                self.step = Step::Installing;
+            }
+            Err(err) => self.error = Some(format!("failed to write script: {err}")),
+        }
+    }
+
+    fn start_extract(&mut self) {
+        if let Some((path, _)) = self.found_vm.clone() {
+            let locked = Command::new("qemu-img")
+                .args(["info", &path.display().to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|status| !status.success())
+                .unwrap_or(false);
+            if locked {
+                self.error = Some(
+                    "The VM image is in use (is the VM running?). Shut it down and retry.".into(),
+                );
+                return;
+            }
+        }
+        let path = match normalize_vm_path(&self.extract_path) {
+            Some(path) => path,
+            None => {
+                self.error = Some("Enter an absolute path inside the VM (no ..).".into());
+                return;
+            }
+        };
+        let dest = self.extract_dest_path();
+        let out = cwd();
+        self.extract_tail.clear();
+        match generate::generate_extract(
+            &self.vm_disk_name(),
+            &path,
+            &dest,
+            &self.extract_command,
+            &self.iso_dir,
+            &out,
+        ) {
+            Ok(file) => {
+                self.generated = Some(vec![file]);
+                self.error = None;
+                self.install = Some(InstallState::start(&out, Job::Extract));
+                self.step = Step::Installing;
+            }
+            Err(err) => self.error = Some(format!("failed to write script: {err}")),
+        }
+    }
+
+    fn apply_memory_edit(&mut self) {
+        let out = cwd();
+        let usbs = self.selected_usbs();
+        let memory = self.memory_gib.unwrap_or(4);
+        match generate::write_run_script(
+            &out,
+            &self.script_name,
+            self.net_mode(),
+            &usbs,
+            &self.vm_disk_name(),
+            memory,
+        ) {
+            Ok(path) => {
+                self.generated = Some(vec![path]);
+                self.notice = Some(format!("Memory set to {memory} GiB."));
+                self.error = None;
+                self.step = Step::Done;
+            }
+            Err(err) => self.error = Some(format!("failed to update run script: {err}")),
+        }
+    }
+
+    fn load_tools(&mut self) {
+        let names: Vec<String> = TOOL_CANDIDATES
+            .iter()
+            .map(|(_, package)| package.to_string())
+            .collect();
+        let checks = packages::check(&names);
+        self.tools = TOOL_CANDIDATES
+            .iter()
+            .zip(checks)
+            .filter(|(_, check)| {
+                matches!(
+                    check.source,
+                    packages::Source::Official | packages::Source::Aur
+                )
+            })
+            .map(|((label, _), check)| ToolOption {
+                label,
+                package: check.name,
+                source: check.source,
+            })
+            .collect();
+        let default_tool = self.profile_value("default_tool");
+        self.tool_index = default_tool
+            .and_then(|name| self.tools.iter().position(|tool| tool.package == name))
+            .or_else(|| self.tools.iter().position(|tool| tool.label == "opencode"))
+            .unwrap_or(0);
+        self.step = Step::ToolSelect;
+    }
+
+    fn enter_filename_step(&mut self) {
+        let size = self.disk_gib.unwrap_or(10);
+        let base = generate::default_script_name(size, self.net_mode());
+        self.default_script = generate::unique_script_name(&self.vm_dir, &base);
+        self.script_name.clear();
+        self.error = None;
+        self.step = Step::FileName;
+    }
+
+    fn vm_disk_name(&self) -> String {
+        self.found_vm
+            .as_ref()
+            .and_then(|(path, _)| path.file_name())
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| generate::DISK.to_string())
+    }
+
+    /// Seed USB/network selections from the VM's existing launch script.
+    fn load_run_config(&mut self) {
+        let config = generate::read_run_config(&cwd());
+        for (device, selected) in self.usb_devices.iter().zip(self.usb_selected.iter_mut()) {
+            *selected = config
+                .usbs
+                .iter()
+                .any(|(vendor, product)| *vendor == device.vendor && *product == device.product);
+        }
+        if let Some(net) = config.net {
+            if let Some(index) = NetMode::ALL.iter().position(|mode| *mode == net) {
+                self.net_index = index;
+            }
+        }
+        if let Some(memory) = config.memory_gib {
+            self.memory_gib = Some(memory);
+            self.memory_input = memory.to_string();
+        }
+        let size = self.found_vm.as_ref().map(|(_, size)| size >> 30).unwrap_or(10);
+        self.script_name = config.script.unwrap_or_else(|| {
+            let base = generate::default_script_name(size, self.net_mode());
+            generate::unique_script_name(&cwd(), &base)
+        });
+    }
+
+    fn apply_usb_edit(&mut self) {
+        let out = cwd();
+        let usbs = self.selected_usbs();
+        let count = usbs.len();
+        match generate::write_run_script(
+            &out,
+            &self.script_name,
+            self.net_mode(),
+            &usbs,
+            &self.vm_disk_name(),
+            self.memory_gib.unwrap_or(4),
+        ) {
+            Ok(path) => {
+                self.generated = Some(vec![path]);
+                self.notice = Some(format!("USB passthrough updated: {count} device(s)."));
+                self.error = None;
+                self.step = Step::Done;
+            }
+            Err(err) => self.error = Some(format!("failed to update run-vm.sh: {err}")),
+        }
+    }
+
+    fn apply_net_edit(&mut self) {
+        let out = cwd();
+        let net = self.net_mode();
+        let usbs = self.selected_usbs();
+        if let Err(err) = generate::write_run_script(
+            &out,
+            &self.script_name,
+            net,
+            &usbs,
+            &self.vm_disk_name(),
+            self.memory_gib.unwrap_or(4),
+        ) {
+            self.error = Some(format!("failed to update run script: {err}"));
+            return;
+        }
+        match generate::generate_edit_net(&self.vm_disk_name(), net, &self.iso_dir, &out) {
+            Ok(file) => {
+                self.generated = Some(vec![file]);
+                self.error = None;
+                self.notice = None;
+                self.install = Some(InstallState::start(&out, Job::EditNet));
+                self.step = Step::Installing;
+            }
+            Err(err) => self.error = Some(format!("failed to write script: {err}")),
+        }
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        let code = key.code;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
+        match self.step {
+            Step::Start => match code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.start_index = (self.start_index + 2) % 3;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.start_index = (self.start_index + 1) % 3;
+                }
+                KeyCode::Enter | KeyCode::Char('l') => match self.start_index {
+                    0 => self.start_new_vm(),
+                    1 => {
+                        self.refresh_vms();
+                        self.list_index = 0;
+                        self.error = None;
+                        self.step = Step::List;
+                    }
+                    _ => self.step = Step::Settings,
+                },
+                KeyCode::Esc => self.quit = true,
+                _ => {}
+            },
+
+            Step::List => {
+                let total = self.vms.len() + 1;
+                match code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.list_index = (self.list_index + total - 1) % total;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        self.list_index = (self.list_index + 1) % total;
+                    }
+                    KeyCode::Char('g') => self.list_index = 0,
+                    KeyCode::Char('G') => self.list_index = total - 1,
+                    KeyCode::Char('y') | KeyCode::Char('Y') if self.confirm_remove.is_some() => {
+                        if let (Some(id), Some(registry)) = (self.confirm_remove, &self.registry) {
+                            let _ = registry.remove_vm(id);
+                        }
+                        self.confirm_remove = None;
+                        self.refresh_vms();
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') if self.confirm_remove.is_some() => {
+                        self.confirm_remove = None;
+                    }
+                    KeyCode::Char('r') | KeyCode::Char('R') if self.confirm_remove.is_some() => {
+                        if let Some(id) = self.confirm_remove {
+                            if let Some(record) = self.vms.iter().find(|vm| vm.id == id) {
+                                self.relink_input = record.path.display().to_string();
+                            }
+                        }
+                        self.error = None;
+                        self.step = Step::RelinkPath;
+                    }
+                    KeyCode::Enter | KeyCode::Char('l') => self.open_selected_vm(),
+                    KeyCode::Esc | KeyCode::Char('h') => self.step = Step::Start,
+                    _ => {}
+                }
+            }
+
+            Step::Settings => match code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.settings_index = (self.settings_index + 5) % 6;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.settings_index = (self.settings_index + 1) % 6;
+                }
+                KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Char('l') => match self.settings_index {
+                    0 => {
+                        self.refresh_profiles();
+                        self.profile_index = 0;
+                        self.confirm_profile_remove = None;
+                        self.profile_conflict = None;
+                        self.notice = None;
+                        self.error = None;
+                        self.step = Step::Profiles;
+                    }
+                    1 => {
+                        self.refresh_updates();
+                        self.error = None;
+                        self.notice = None;
+                        self.step = Step::Updates;
+                    }
+                    2 => {
+                        self.theme_saved = self.theme_index;
+                        self.step = Step::Themes;
+                    }
+                    3 => self.toggle_vim_mode(),
+                    4 => self.toggle_banner(),
+                    _ => self.step = Step::Start,
+                },
+                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::Start,
+                _ => {}
+            },
+
+            Step::Updates => match code {
+                KeyCode::Char('d') | KeyCode::Char('D') => self.start_iso_update(),
+                KeyCode::Char('r') | KeyCode::Char('R') => {
+                    self.error = None;
+                    self.notice = None;
+                    self.refresh_updates();
+                }
+                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::Settings,
+                _ => {}
+            },
+
+            Step::Themes => match code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.theme_index = (self.theme_index + theme::THEMES.len() - 1)
+                        % theme::THEMES.len();
+                    theme::set_theme(theme::THEMES[self.theme_index]);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.theme_index = (self.theme_index + 1) % theme::THEMES.len();
+                    theme::set_theme(theme::THEMES[self.theme_index]);
+                }
+                KeyCode::Char('g') => {
+                    self.theme_index = 0;
+                    theme::set_theme(theme::THEMES[self.theme_index]);
+                }
+                KeyCode::Char('G') => {
+                    self.theme_index = theme::THEMES.len() - 1;
+                    theme::set_theme(theme::THEMES[self.theme_index]);
+                }
+                KeyCode::Enter | KeyCode::Char('l') => {
+                    if let Some(registry) = &self.registry {
+                        let _ = registry
+                            .set_setting("theme", theme::THEMES[self.theme_index].name);
+                    }
+                    self.step = Step::Settings;
+                }
+                KeyCode::Esc | KeyCode::Char('h') => {
+                    self.theme_index = self.theme_saved;
+                    theme::set_theme(theme::THEMES[self.theme_index]);
+                    self.step = Step::Settings;
+                }
+                _ => {}
+            },
+
+            Step::Defaults => match code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    let total = DEFAULT_KEYS.len() + 2;
+                    self.defaults_index = (self.defaults_index + total - 1) % total;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    let total = DEFAULT_KEYS.len() + 2;
+                    self.defaults_index = (self.defaults_index + 1) % total;
+                }
+                KeyCode::Enter | KeyCode::Char('l') => {
+                    if self.defaults_index < DEFAULT_KEYS.len() {
+                        self.default_edit_masked = self.defaults_index == 4;
+                        let current = self.default_value(self.defaults_index);
+                        self.default_edit_input = if self.default_edit_masked {
+                            String::new()
+                        } else {
+                            current
+                        };
+                        self.step = Step::DefaultEdit;
+                    } else if self.defaults_index == DEFAULT_KEYS.len() {
+                        self.reset_defaults();
+                        self.step = Step::Defaults;
+                    } else {
+                        self.step = Step::Profiles;
+                    }
+                }
+                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::Profiles,
+                _ => {}
+            },
+
+            Step::DefaultEdit => match code {
+                KeyCode::Char(c) if !c.is_control() => self.default_edit_input.push(c),
+                KeyCode::Backspace => {
+                    self.default_edit_input.pop();
+                }
+                KeyCode::Enter => {
+                    self.store_default(self.defaults_index, &self.default_edit_input);
+                    if self.defaults_profile == self.wizard_profile {
+                        let input = self.default_edit_input.trim().to_string();
+                        match self.defaults_index {
+                            0 => self.disk_input = self.default_edit_input.clone(),
+                            1 => self.memory_input = self.default_edit_input.clone(),
+                            3 => self.username = TextInput::new(&self.default_edit_input),
+                            4 => self.password = TextInput::new(&self.default_edit_input),
+                            5 => self.packages_input = self.default_edit_input.clone(),
+                            6 => {
+                                let old = self.vm_dir.clone();
+                                let new = if input.is_empty() {
+                                    default_vm_dir()
+                                } else {
+                                    PathBuf::from(&input)
+                                };
+                                self.vm_dir = new.clone();
+                                self.move_iso_between(&old, &new);
+                            }
+                            7 => self.extract_command = self.default_edit_input.clone(),
+                            8 => {
+                                let old = self.iso_dir.clone();
+                                let new = if input.is_empty() {
+                                    generate::default_iso_dir()
+                                } else {
+                                    PathBuf::from(&input)
+                                };
+                                self.iso_dir = new.clone();
+                                self.move_iso_between(&old, &new);
+                            }
+                            // the AI tool default is applied when the tool list loads
+                            _ => {}
+                        }
+                    }
+                    self.step = Step::Defaults;
+                }
+                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::Defaults,
+                _ => {}
+            },
+
+            Step::Profiles => {
+                let menu_len = self.profiles_menu_len();
+                let new_index = self.profiles.len() + 1;
+                let restore_index = self.profiles.len() + 2;
+                match code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.profile_index = (self.profile_index + menu_len - 1) % menu_len;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        self.profile_index = (self.profile_index + 1) % menu_len;
+                    }
+                    KeyCode::Char('g') => self.profile_index = 0,
+                    KeyCode::Char('G') => self.profile_index = menu_len - 1,
+                    KeyCode::Char('y') | KeyCode::Char('Y')
+                        if self.confirm_profile_remove.is_some() =>
+                    {
+                        if let (Some(id), Some(registry)) =
+                            (self.confirm_profile_remove, &self.registry)
+                        {
+                            let _ = registry.remove_profile(id);
+                        }
+                        self.confirm_profile_remove = None;
+                        self.refresh_profiles();
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N')
+                        if self.confirm_profile_remove.is_some() =>
+                    {
+                        self.confirm_profile_remove = None;
+                    }
+                    KeyCode::Char('d') | KeyCode::Char('D') if self.profile_index > 0 => {
+                        if let Some(profile) = self.profiles.get(self.profile_index - 1) {
+                            self.confirm_profile_remove = Some(profile.id);
+                        }
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') if self.confirm_profile_remove.is_none() => {
+                        self.profile_name_input.clear();
+                        self.profile_seed = if self.profile_index == 0 {
+                            ProfileSeed::Generic
+                        } else {
+                            self.profiles
+                                .get(self.profile_index - 1)
+                                .map(|profile| ProfileSeed::Profile(profile.id))
+                                .unwrap_or(ProfileSeed::Generic)
+                        };
+                        self.error = None;
+                        self.step = Step::ProfileName;
+                    }
+                    KeyCode::Enter | KeyCode::Char('l') => {
+                        if self.profile_index == 0 || self.profile_index <= self.profiles.len() {
+                            self.open_profile_defaults(self.profile_index);
+                        } else if self.profile_index == new_index {
+                            self.profile_name_input.clear();
+                            self.profile_seed = ProfileSeed::Generic;
+                            self.error = None;
+                            self.step = Step::ProfileName;
+                        } else if self.profile_index == restore_index {
+                            self.restore_presets();
+                        } else {
+                            self.step = Step::Settings;
+                        }
+                    }
+                    KeyCode::Esc | KeyCode::Char('h') => self.step = Step::Settings,
+                    _ => {}
+                }
+            }
+
+            Step::ProfileSelect => {
+                let total = self.profiles.len() + 1;
+                match code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.profile_select_index = (self.profile_select_index + total - 1) % total;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        self.profile_select_index = (self.profile_select_index + 1) % total;
+                    }
+                    KeyCode::Char('g') => self.profile_select_index = 0,
+                    KeyCode::Char('G') => self.profile_select_index = total - 1,
+                    KeyCode::Enter | KeyCode::Char('l') => {
+                        self.choose_profile(self.profile_select_index);
+                    }
+                    KeyCode::Esc | KeyCode::Char('h') => self.step = Step::Start,
+                    _ => {}
+                }
+            }
+
+            Step::ProfileName => match code {
+                KeyCode::Char('u') if ctrl => {
+                    self.profile_name_input.clear();
+                    self.error = None;
+                }
+                KeyCode::Char(c) if !c.is_control() => {
+                    self.profile_name_input.push(c);
+                    self.error = None;
+                }
+                KeyCode::Backspace => {
+                    self.profile_name_input.pop();
+                    self.error = None;
+                }
+                KeyCode::Tab => self.cycle_seed(true),
+                KeyCode::BackTab => self.cycle_seed(false),
+                KeyCode::Enter => self.submit_profile_name(),
+                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::Profiles,
+                _ => {}
+            },
+
+            Step::ProfileConflict => match code {
+                KeyCode::Char('o') | KeyCode::Char('O') => self.resolve_profile_conflict(true),
+                KeyCode::Char('v') | KeyCode::Char('V') => self.resolve_profile_conflict(false),
+                KeyCode::Esc | KeyCode::Char('h') => {
+                    self.profile_conflict = None;
+                    self.step = Step::ProfileName;
+                }
+                _ => {}
+            },
+
+            Step::VmMenu => match code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.menu_index = (self.menu_index + 4) % 5;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.menu_index = (self.menu_index + 1) % 5;
+                }
+                KeyCode::Enter | KeyCode::Char('l') => match self.menu_index {
+                    0 => self.boot_selected(),
+                    1 => {
+                        self.load_run_config();
+                        self.edit_index = 0;
+                        self.step = Step::EditMenu;
+                    }
+                    2 => {
+                        self.error = None;
+                        self.extract_tail.clear();
+                        self.reload_extractions();
+                        self.load_extract_command();
+                        self.extract_index = 0;
+                        self.extract_input_focus = true;
+                        self.step = Step::ExtractPath;
+                    }
+                    3 => {
+                        self.inject_input.clear();
+                        self.inject_items.clear();
+                        self.inject_checked_for.clear();
+                        self.inject_dest = "/root/inbox".to_string();
+                        self.error = None;
+                        self.step = Step::InjectPaths;
+                        self.refresh_completions();
+                    }
+                    _ => self.step = Step::List,
+                },
+                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::List,
+                _ => {}
+            },
+
+            Step::RelinkPath => match code {
+                KeyCode::Char(c) if !c.is_control() => self.relink_input.push(c),
+                KeyCode::Backspace => {
+                    self.relink_input.pop();
+                }
+                KeyCode::Enter => {
+                    let path = absolute_path(&self.relink_input, &cwd());
+                    match path {
+                        Some(path) if path.is_file() && disk::qcow2_virtual_size(&path).is_some() => {
+                            if let (Some(id), Some(registry)) =
+                                (self.confirm_remove, &self.registry)
+                            {
+                                match registry.relink_vm(id, &path) {
+                                    Ok(()) => {
+                                        self.confirm_remove = None;
+                                        self.error = None;
+                                        self.refresh_vms();
+                                        self.step = Step::List;
+                                    }
+                                    Err(err) => {
+                                        self.error =
+                                            Some(format!("failed to reconnect: {err}"))
+                                    }
+                                }
+                            }
+                        }
+                        Some(path) => {
+                            self.error = Some(format!("Not a qcow2 image: {}", path.display()))
+                        }
+                        None => self.error = Some("Enter a path.".into()),
+                    }
+                }
+                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::List,
+                _ => {}
+            },
+
+            Step::ImportPath => match code {
+                KeyCode::Char(c) if !c.is_control() => {
+                    self.import_input.push(c);
+                    self.refresh_completions();
+                }
+                KeyCode::Backspace => {
+                    self.import_input.pop();
+                    self.refresh_completions();
+                }
+                KeyCode::Tab | KeyCode::Right => self.accept_completion(),
+                KeyCode::Up if !self.completions.is_empty() => {
+                    self.completion_index = (self.completion_index + self.completions.len() - 1)
+                        % self.completions.len();
+                }
+                KeyCode::Down if !self.completions.is_empty() => {
+                    self.completion_index =
+                        (self.completion_index + 1) % self.completions.len();
+                }
+                KeyCode::Enter => self.import_vm(),
+                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::List,
+                _ => {}
+            },
+
+            Step::ExtractPath => {
+                let has_history = !self.extractions.is_empty();
+                match code {
+                    KeyCode::Up | KeyCode::Char('k') if has_history => {
+                        if self.extract_input_focus {
+                            self.extract_input_focus = false;
+                            self.extract_index = self.extractions.len() - 1;
+                        } else {
+                            self.extract_index = (self.extract_index + self.extractions.len() - 1)
+                                % self.extractions.len();
+                        }
+                    }
+                    KeyCode::Down | KeyCode::Char('j') if has_history => {
+                        if !self.extract_input_focus {
+                            if self.extract_index + 1 < self.extractions.len() {
+                                self.extract_index += 1;
+                            } else {
+                                self.extract_input_focus = true;
+                            }
+                        }
+                    }
+                    KeyCode::Tab if has_history => {
+                        self.extract_input_focus = !self.extract_input_focus;
+                        if !self.extract_input_focus {
+                            self.extract_index = self.extractions.len() - 1;
+                        }
+                    }
+                    KeyCode::Delete | KeyCode::Char('d')
+                        if !self.extract_input_focus && has_history =>
+                    {
+                        let entry = self.extractions[self.extract_index].clone();
+                        if let Some(registry) = &self.registry {
+                            let _ = registry.remove_extraction(entry.id);
+                        }
+                        self.reload_extractions();
+                    }
+                    KeyCode::Char(c) if self.extract_input_focus && !c.is_control() => {
+                        self.extract_path.push(c)
+                    }
+                    KeyCode::Backspace if self.extract_input_focus => {
+                        self.extract_path.pop();
+                    }
+                    KeyCode::Enter => {
+                        if !self.extract_input_focus && has_history {
+                            let entry = self.extractions[self.extract_index].clone();
+                            self.extract_path = entry.path;
+                            self.extract_dest = entry.dest;
+                            self.error = None;
+                            self.step = Step::ExtractDest;
+                            self.refresh_completions();
+                        } else if normalize_vm_path(&self.extract_path).is_some() {
+                            self.error = None;
+                            self.step = Step::ExtractDest;
+                            self.refresh_completions();
+                        } else {
+                            self.error =
+                                Some("Enter an absolute path inside the VM (no ..).".into());
+                        }
+                    }
+                    KeyCode::Esc | KeyCode::Char('h') => self.step = Step::VmMenu,
+                    _ => {}
+                }
+            }
+
+            Step::ExtractDest if self.extract_overwrite.is_some() => match code {
+                KeyCode::Enter => {
+                    self.extract_overwrite = None;
+                    self.start_extract();
+                }
+                _ => self.extract_overwrite = None,
+            },
+
+            Step::ExtractDest => match code {
+                KeyCode::Char(c) if !c.is_control() => {
+                    self.extract_dest.push(c);
+                    self.refresh_completions();
+                }
+                KeyCode::Backspace => {
+                    self.extract_dest.pop();
+                    self.refresh_completions();
+                }
+                KeyCode::Tab | KeyCode::Right => self.accept_completion(),
+                KeyCode::Up if !self.completions.is_empty() => {
+                    self.completion_index = (self.completion_index + self.completions.len() - 1)
+                        % self.completions.len();
+                }
+                KeyCode::Down if !self.completions.is_empty() => {
+                    self.completion_index =
+                        (self.completion_index + 1) % self.completions.len();
+                }
+                KeyCode::Enter => self.request_extract(),
+                KeyCode::Esc | KeyCode::Char('h') => {
+                    self.extract_overwrite = None;
+                    self.step = Step::ExtractPath;
+                }
+                _ => {}
+            },
+
+            Step::ExtractCommand => match code {
+                KeyCode::Char(c) if !c.is_control() => self.extract_command_input.push(c),
+                KeyCode::Backspace => {
+                    self.extract_command_input.pop();
+                }
+                KeyCode::Enter => {
+                    let vm_path = self
+                        .found_vm
+                        .as_ref()
+                        .map(|(path, _)| path.clone())
+                        .unwrap_or_default();
+                    if let Some(registry) = &self.registry {
+                        let _ = registry.set_setting(
+                            &format!("extract_cmd:{}", vm_path.display()),
+                            &self.extract_command_input,
+                        );
+                    }
+                    self.extract_command = self.extract_command_input.clone();
+                    self.error = None;
+                    self.step = Step::EditMenu;
+                }
+                KeyCode::Char('g') if ctrl => {
+                    if let Some(registry) = &self.registry {
+                        let vm_path = self
+                            .found_vm
+                            .as_ref()
+                            .map(|(path, _)| path.clone())
+                            .unwrap_or_default();
+                        let _ = registry.set_setting("extract_cmd_global", &self.extract_command_input);
+                        let _ = registry.remove_setting(&format!("extract_cmd:{}", vm_path.display()));
+                    }
+                    self.extract_command = self.extract_command_input.clone();
+                    self.error = None;
+                    self.step = Step::EditMenu;
+                }
+                KeyCode::Char('d') if ctrl => {
+                    if let Some(registry) = &self.registry {
+                        let vm_path = self
+                            .found_vm
+                            .as_ref()
+                            .map(|(path, _)| path.clone())
+                            .unwrap_or_default();
+                        let _ = registry.remove_setting(&format!("extract_cmd:{}", vm_path.display()));
+                    }
+                    self.load_extract_command();
+                    self.error = None;
+                    self.step = Step::EditMenu;
+                }
+                KeyCode::Esc => self.step = Step::EditMenu,
+                _ => {}
+            },
+
+            Step::RamSize => match code {
+                KeyCode::Char('u') if ctrl => {
+                    self.memory_input.clear();
+                    self.error = None;
+                }
+                KeyCode::Char(c) if c.is_ascii_digit() => {
+                    self.memory_input.push(c);
+                    self.error = None;
+                }
+                KeyCode::Backspace => {
+                    self.memory_input.pop();
+                    self.error = None;
+                }
+                KeyCode::Enter => match self.memory_input.parse::<u64>() {
+                    Ok(gib) if (1..=128).contains(&gib) => {
+                        self.memory_gib = Some(gib);
+                        self.error = None;
+                        self.step = Step::Network;
+                    }
+                    _ => self.error = Some("Enter a whole number of GiB for RAM (1-128).".into()),
+                },
+                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::DiskSize,
+                _ => {}
+            },
+
+            Step::ConnectScript => match code {
+                KeyCode::Up | KeyCode::Char('k') if !self.scripts.is_empty() => {
+                    self.script_cursor =
+                        (self.script_cursor + self.scripts.len() - 1) % self.scripts.len();
+                }
+                KeyCode::Down | KeyCode::Char('j') if !self.scripts.is_empty() => {
+                    self.script_cursor = (self.script_cursor + 1) % self.scripts.len();
+                }
+                KeyCode::Char('g') => self.script_cursor = 0,
+                KeyCode::Char('G') => self.script_cursor = self.scripts.len().saturating_sub(1),
+                KeyCode::Enter | KeyCode::Char('l') => {
+                    if let Some(name) = self.scripts.get(self.script_cursor).cloned() {
+                        let dir = self
+                            .found_vm
+                            .as_ref()
+                            .and_then(|(path, _)| path.parent())
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(cwd);
+                        match generate::set_run_script(&dir, &name) {
+                            Ok(()) => {
+                                self.notice = Some(format!("Launch script set to '{name}'."));
+                                self.error = None;
+                                self.step = Step::Done;
+                            }
+                            Err(err) => {
+                                self.error = Some(format!("failed to save the launch script: {err}"))
+                            }
+                        }
+                    }
+                }
+                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::EditMenu,
+                _ => {}
+            },
+
+            Step::EditNickname => match code {
+                KeyCode::Char('u') if ctrl => {
+                    self.nickname_input.clear();
+                    self.error = None;
+                }
+                KeyCode::Char(c) if !c.is_control() => {
+                    self.nickname_input.push(c);
+                    self.error = None;
+                }
+                KeyCode::Backspace => {
+                    self.nickname_input.pop();
+                    self.error = None;
+                }
+                KeyCode::Enter => {
+                    let path = self.found_vm.as_ref().map(|(path, _)| path.clone());
+                    if let Some(record) = self.vms.iter().find(|vm| Some(&vm.path) == path.as_ref()) {
+                        let name = self.nickname_input.trim().to_string();
+                        if let Some(registry) = &self.registry {
+                            let _ = registry.rename_vm(record.id, &name);
+                        }
+                        self.refresh_vms();
+                        self.notice = Some(format!("Nickname set to '{name}'."));
+                        self.error = None;
+                        self.step = Step::Done;
+                    } else {
+                        self.error = Some("VM is not in the registry.".into());
+                    }
+                }
+                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::EditMenu,
+                _ => {}
+            },
+
+            Step::EditMemory => match code {
+                KeyCode::Char('u') if ctrl => {
+                    self.memory_input.clear();
+                    self.error = None;
+                }
+                KeyCode::Char(c) if c.is_ascii_digit() => {
+                    self.memory_input.push(c);
+                    self.error = None;
+                }
+                KeyCode::Backspace => {
+                    self.memory_input.pop();
+                    self.error = None;
+                }
+                KeyCode::Enter => match self.memory_input.parse::<u64>() {
+                    Ok(gib) if (1..=128).contains(&gib) => {
+                        self.memory_gib = Some(gib);
+                        self.apply_memory_edit();
+                    }
+                    _ => self.error = Some("Enter a whole number of GiB for RAM (1-128).".into()),
+                },
+                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::EditMenu,
+                _ => {}
+            },
+
+            Step::EditMenu => match code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.edit_index = (self.edit_index + 7) % 8;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.edit_index = (self.edit_index + 1) % 8;
+                }
+                KeyCode::Enter | KeyCode::Char('l') => match self.edit_index {
+                    0 => {
+                        self.found_vm = disk::find_vm(&cwd());
+                        match &self.found_vm {
+                            Some((_, size)) => {
+                                self.expand_input = format!("{}", size / (1 << 30) + 10);
+                                self.error = None;
+                                self.step = Step::ExpandSize;
+                            }
+                            None => {
+                                self.error = Some("No .qcow2 VM found in this folder.".into())
+                            }
+                        }
+                    }
+                    1 => {
+                        self.usb_cursor = 0;
+                        self.step = Step::EditUsb;
+                    }
+                    2 => self.step = Step::EditNet,
+                    3 => {
+                        self.memory_input = self.memory_gib.unwrap_or(4).to_string();
+                        self.step = Step::EditMemory;
+                    }
+                    4 => {
+                        let path = self.found_vm.as_ref().map(|(path, _)| path.clone());
+                        match self.vms.iter().find(|vm| Some(&vm.path) == path.as_ref()) {
+                            Some(record) => {
+                                self.nickname_input = record.name.clone();
+                                self.step = Step::EditNickname;
+                            }
+                            None => {
+                                self.error =
+                                    Some("VM is not in the registry - import it from List.".into())
+                            }
+                        }
+                    }
+                    5 => {
+                        let dir = self
+                            .found_vm
+                            .as_ref()
+                            .and_then(|(path, _)| path.parent())
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(cwd);
+                        self.scripts = generate::boot_scripts(&dir);
+                        self.script_cursor = 0;
+                        self.step = Step::ConnectScript;
+                    }
+                    6 => {
+                        self.load_extract_command();
+                        self.extract_command_input = self.extract_command.clone();
+                        self.step = Step::ExtractCommand;
+                    }
+                    _ => self.step = Step::Start,
+                },
+                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::Start,
+                _ => {}
+            },
+
+            Step::EditUsb => match code {
+                KeyCode::Up | KeyCode::Char('k') if !self.usb_devices.is_empty() => {
+                    self.usb_cursor =
+                        (self.usb_cursor + self.usb_devices.len() - 1) % self.usb_devices.len();
+                }
+                KeyCode::Down | KeyCode::Char('j') if !self.usb_devices.is_empty() => {
+                    self.usb_cursor = (self.usb_cursor + 1) % self.usb_devices.len();
+                }
+                KeyCode::Char('g') => self.usb_cursor = 0,
+                KeyCode::Char('G') => self.usb_cursor = self.usb_devices.len().saturating_sub(1),
+                KeyCode::Char(' ') => {
+                    if let Some(selected) = self.usb_selected.get_mut(self.usb_cursor) {
+                        *selected = !*selected;
+                    }
+                }
+                KeyCode::Enter | KeyCode::Char('l') => self.apply_usb_edit(),
+                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::EditMenu,
+                _ => {}
+            },
+
+            Step::EditNet => match code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.net_index =
+                        (self.net_index + NetMode::ALL.len() - 1) % NetMode::ALL.len();
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.net_index = (self.net_index + 1) % NetMode::ALL.len();
+                }
+                KeyCode::Char('g') => self.net_index = 0,
+                KeyCode::Char('G') => self.net_index = NetMode::ALL.len() - 1,
+                KeyCode::Enter | KeyCode::Char('l') => self.apply_net_edit(),
+                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::EditMenu,
+                _ => {}
+            },
+
+            Step::ExpandSize => match code {
+                KeyCode::Char('u') if ctrl => {
+                    self.expand_input.clear();
+                    self.error = None;
+                }
+                KeyCode::Char(c) if c.is_ascii_digit() => {
+                    self.expand_input.push(c);
+                    self.error = None;
+                }
+                KeyCode::Backspace => {
+                    self.expand_input.pop();
+                    self.error = None;
+                }
+                KeyCode::Enter => {
+                    let target_gib = self.expand_input.parse::<u64>().ok();
+                    let current = self.found_vm.clone();
+                    match (target_gib, current) {
+                        (Some(gib), Some((path, current))) if gib >= 1 => {
+                            let target = gib * (1 << 30);
+                            if target < current {
+                                self.error = Some(
+                                    "The size you requested is smaller than the current size, exiting..."
+                                        .into(),
+                                );
+                            } else if target == current {
+                                self.error = Some(
+                                    "The size you requested is the same as the current size, exiting..."
+                                        .into(),
+                                );
+                            } else {
+                                let disk_name = path
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .to_string();
+                                let out = cwd();
+                                match generate::generate_expand(&disk_name, gib, &self.iso_dir, &out) {
+                                    Ok(file) => {
+                                        self.generated = Some(vec![file]);
+                                        self.error = None;
+                                        self.install =
+                                            Some(InstallState::start(&out, Job::Expand));
+                                        self.step = Step::Installing;
+                                    }
+                                    Err(err) => {
+                                        self.error =
+                                            Some(format!("failed to write script: {err}"))
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            self.error = Some("Enter a whole number of GiB (e.g. 20G).".into())
+                        }
+                    }
+                }
+                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::Start,
+                _ => {}
+            },
+
+            Step::DiskSize => match code {
+                KeyCode::Char('u') if ctrl => {
+                    self.disk_input.clear();
+                    self.error = None;
+                }
+                KeyCode::Char(c) if c.is_ascii_digit() => {
+                    self.disk_input.push(c);
+                    self.error = None;
+                }
+                KeyCode::Backspace => {
+                    self.disk_input.pop();
+                    self.error = None;
+                }
+                KeyCode::Enter => match self.disk_input.parse::<u64>() {
+                    Ok(gib) if gib >= 6 => {
+                        self.disk_gib = Some(gib);
+                        self.error = None;
+                        self.step = Step::RamSize;
+                    }
+                    _ => {
+                        self.error =
+                            Some("Enter a whole number of GiB, at least 6 (e.g. 10).".into())
+                    }
+                },
+                KeyCode::Esc => self.quit = true,
+                _ => {}
+            },
+
+            Step::Network => match code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.net_index =
+                        (self.net_index + NetMode::ALL.len() - 1) % NetMode::ALL.len();
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.net_index = (self.net_index + 1) % NetMode::ALL.len();
+                }
+                KeyCode::Char('g') => self.net_index = 0,
+                KeyCode::Char('G') => self.net_index = NetMode::ALL.len() - 1,
+                KeyCode::Enter | KeyCode::Char('l') => {
+                    self.error = None;
+                    self.step = Step::UsbAsk;
+                }
+                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::DiskSize,
+                _ => {}
+            },
+
+            Step::UsbAsk => match code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    if self.usb_devices.is_empty() {
+                        self.error = Some("No USB devices detected on this host.".into());
+                    } else {
+                        self.want_usb = true;
+                        self.error = None;
+                        self.step = Step::UsbSelect;
+                    }
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.want_usb = false;
+                    self.error = None;
+                    self.step = Step::Account;
+                }
+                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::Network,
+                _ => {}
+            },
+
+            Step::UsbSelect => match code {
+                KeyCode::Up | KeyCode::Char('k') if !self.usb_devices.is_empty() => {
+                    self.usb_cursor =
+                        (self.usb_cursor + self.usb_devices.len() - 1) % self.usb_devices.len();
+                }
+                KeyCode::Down | KeyCode::Char('j') if !self.usb_devices.is_empty() => {
+                    self.usb_cursor = (self.usb_cursor + 1) % self.usb_devices.len();
+                }
+                KeyCode::Char('g') => self.usb_cursor = 0,
+                KeyCode::Char('G') => {
+                    self.usb_cursor = self.usb_devices.len().saturating_sub(1)
+                }
+                KeyCode::Char(' ') => {
+                    if let Some(selected) = self.usb_selected.get_mut(self.usb_cursor) {
+                        *selected = !*selected;
+                    }
+                }
+                KeyCode::Enter | KeyCode::Char('l') => self.step = Step::Account,
+                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::UsbAsk,
+                _ => {}
+            },
+
+            Step::Account => self.handle_account_key(key),
+
+            Step::GuiAsk => match code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.gui = true;
+                    self.step = Step::EditorAsk;
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.gui = false;
+                    self.step = Step::EditorAsk;
+                }
+                KeyCode::Esc | KeyCode::Char('h') => {
+                    self.step = Step::Account;
+                }
+                _ => {}
+            },
+
+            Step::EditorAsk => match code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.editor_index =
+                        (self.editor_index + Editor::ALL.len() - 1) % Editor::ALL.len();
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.editor_index = (self.editor_index + 1) % Editor::ALL.len();
+                }
+                KeyCode::Char('g') => self.editor_index = 0,
+                KeyCode::Char('G') => self.editor_index = Editor::ALL.len() - 1,
+                KeyCode::Enter | KeyCode::Char('l') => self.load_tools(),
+                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::GuiAsk,
+                _ => {}
+            },
+
+            Step::ToolSelect => match code {
+                KeyCode::Up | KeyCode::Char('k') if !self.tools.is_empty() => {
+                    self.tool_index =
+                        (self.tool_index + self.tools.len() - 1) % self.tools.len();
+                }
+                KeyCode::Down | KeyCode::Char('j') if !self.tools.is_empty() => {
+                    self.tool_index = (self.tool_index + 1) % self.tools.len();
+                }
+                KeyCode::Char('g') => self.tool_index = 0,
+                KeyCode::Char('G') => self.tool_index = self.tools.len().saturating_sub(1),
+                KeyCode::Enter | KeyCode::Char('l') => self.step = Step::Packages,
+                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::GuiAsk,
+                _ => {}
+            },
+
+            Step::Packages => match code {
+                KeyCode::Char('u') if ctrl => {
+                    self.packages_input.clear();
+                    self.packages.clear();
+                    self.error = None;
+                }
+                KeyCode::Char(c) if !c.is_control() => {
+                    self.packages_input.push(c);
+                    self.error = None;
+                }
+                KeyCode::Backspace => {
+                    self.packages_input.pop();
+                    self.error = None;
+                }
+                KeyCode::Enter => {
+                    // resolved inside the VM (pacman first, then the AUR)
+                    self.packages = packages::parse(&self.packages_input)
+                        .into_iter()
+                        .map(|name| packages::PackageCheck {
+                            name,
+                            source: packages::Source::Unknown,
+                        })
+                        .collect();
+                    self.enter_filename_step();
+                }
+                KeyCode::Esc | KeyCode::Char('h') => {
+                    self.step = Step::Account;
+                }
+                _ => {}
+            },
+
+            Step::InjectPaths => match code {
+                KeyCode::Char(c) if !c.is_control() => {
+                    self.inject_input.push(c);
+                    self.refresh_completions();
+                }
+                KeyCode::Backspace => {
+                    self.inject_input.pop();
+                    self.refresh_completions();
+                }
+                KeyCode::Tab | KeyCode::Right => self.accept_completion(),
+                KeyCode::Up if !self.completions.is_empty() => {
+                    self.completion_index = (self.completion_index + self.completions.len() - 1)
+                        % self.completions.len();
+                }
+                KeyCode::Down if !self.completions.is_empty() => {
+                    self.completion_index =
+                        (self.completion_index + 1) % self.completions.len();
+                }
+                KeyCode::Enter => {
+                    self.completions.clear();
+                    if self.inject_input == self.inject_checked_for {
+                        self.step = Step::InjectDest;
+                    } else {
+                        let items = parse_inject_items(&self.inject_input);
+                        if items.is_empty() {
+                            self.error = Some("Enter at least one file or folder.".into());
+                        } else if items.iter().any(|item| !item.exists) {
+                            self.error =
+                                Some("Some paths do not exist - fix them first.".into());
+                        } else {
+                            self.error = None;
+                        }
+                        self.inject_items = items;
+                        self.inject_checked_for = self.inject_input.clone();
+                    }
+                }
+                KeyCode::Esc | KeyCode::Char('h') => {
+                    self.completions.clear();
+                    self.step = Step::VmMenu;
+                }
+                _ => {}
+            },
+
+            Step::InjectDest => match code {
+                KeyCode::Char(c) if !c.is_control() => self.inject_dest.push(c),
+                KeyCode::Backspace => {
+                    self.inject_dest.pop();
+                }
+                KeyCode::Enter => self.start_inject(),
+                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::InjectPaths,
+                _ => {}
+            },
+
+            Step::FileName => match code {
+                KeyCode::Char('u') if ctrl => {
+                    self.script_name.clear();
+                    self.error = None;
+                }
+                KeyCode::Char(c) if !c.is_control() => {
+                    self.script_name.push(c);
+                    self.error = None;
+                }
+                KeyCode::Backspace => {
+                    self.script_name.pop();
+                    self.error = None;
+                }
+                KeyCode::Enter => {
+                    let typed = self.script_name.trim().to_string();
+                    let name = if typed.is_empty() {
+                        self.default_script.clone()
+                    } else {
+                        typed
+                    };
+                    if name.contains('/') {
+                        self.error = Some("File name cannot contain /.".into());
+                    } else {
+                        self.script_name = generate::unique_script_name(&cwd(), &name);
+                        if self.nickname_input.trim().is_empty() {
+                            self.nickname_input =
+                                self.script_name.trim_end_matches(".sh").to_string();
+                        }
+                        self.error = None;
+                        self.step = Step::Nickname;
+                    }
+                }
+                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::Packages,
+                _ => {}
+            },
+
+            Step::Nickname => match code {
+                KeyCode::Char('u') if ctrl => {
+                    self.nickname_input.clear();
+                    self.error = None;
+                }
+                KeyCode::Char(c) if !c.is_control() => {
+                    self.nickname_input.push(c);
+                    self.error = None;
+                }
+                KeyCode::Backspace => {
+                    self.nickname_input.pop();
+                    self.error = None;
+                }
+                KeyCode::Enter => {
+                    if self.nickname_input.trim().is_empty() {
+                        // no nickname: use the (already created) script name
+                        self.nickname_input =
+                            self.script_name.trim_end_matches(".sh").to_string();
+                    }
+                    self.step = Step::Confirm;
+                }
+                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::FileName,
+                _ => {}
+            },
+
+            Step::Confirm => match code {
+                KeyCode::Enter | KeyCode::Char('l') => {
+                    let out = self.vm_dir.clone();
+                    let _ = std::fs::create_dir_all(&out);
+                    match self.write_scripts(&out) {
+                        Ok(files) => {
+                            self.generated = Some(files);
+                            self.error = None;
+                            self.install = Some(InstallState::start(&out, Job::Install));
+                            self.step = Step::Installing;
+                        }
+                        Err(err) => self.error = Some(err),
+                    }
+                }
+                KeyCode::Char('s') => {
+                    let out = self.vm_dir.clone();
+                    let _ = std::fs::create_dir_all(&out);
+                    match self.write_scripts(&out) {
+                        Ok(files) => {
+                            self.generated = Some(files);
+                            self.error = None;
+                            self.step = Step::Done;
+                        }
+                        Err(err) => self.error = Some(err),
+                    }
+                }
+                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::Nickname,
+                _ => {}
+            },
+
+            Step::Installing => {}
+
+            Step::Done => {
+                if let Some(old) = self.iso_removal_prompt.clone() {
+                    match code {
+                        KeyCode::Char('y') | KeyCode::Char('Y') => self.remove_old_iso(&old),
+                        KeyCode::Char('n') | KeyCode::Char('N') => self.keep_old_iso(&old),
+                        KeyCode::Esc => self.quit = true,
+                        _ => {}
+                    }
+                } else {
+                    match code {
+                        KeyCode::Esc => self.quit = true,
+                        _ => {
+                            // back to the start menu instead of exiting
+                            self.step = Step::Start;
+                            self.start_index = 0;
+                            self.error = None;
+                            self.notice = None;
+                            self.install = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Handle pasted text. The inject step splits pasted files and separates
+    /// them with commas; elsewhere the paste replays as ordinary keystrokes.
+    pub fn handle_paste(&mut self, text: &str) {
+        match self.step {
+            Step::InjectPaths => {
+                let mut added = false;
+                for raw in text.split([',', '\n', '\r']) {
+                    let path = clean_pasted_path(raw);
+                    if path.is_empty() {
+                        continue;
+                    }
+                    if !self.inject_input.is_empty()
+                        && !self.inject_input.ends_with(',')
+                        && !self.inject_input.ends_with(' ')
+                    {
+                        self.inject_input.push_str(", ");
+                    }
+                    self.inject_input.push_str(&path);
+                    added = true;
+                }
+                if added {
+                    // leave a separator ready for the next path
+                    if self.inject_input.ends_with(',') {
+                        self.inject_input.push(' ');
+                    } else if !self.inject_input.ends_with(", ") {
+                        self.inject_input.push_str(", ");
+                    }
+                }
+                self.refresh_completions();
+            }
+            Step::InjectDest => {
+                // the destination is a single line inside the VM
+                for c in text.chars().filter(|c| !c.is_control()) {
+                    self.inject_dest.push(c);
+                }
+            }
+            _ => {
+                for c in text.chars() {
+                    match c {
+                        '\r' => {}
+                        '\n' => {
+                            self.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+                        }
+                        c if !c.is_control() => self
+                            .handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn focus_field(&mut self, field: usize) {
+        self.account_field = field;
+        if self.vim_mode {
+            if let Some(input) = self.account_input_mut() {
+                input.mode = Mode::Normal;
+            }
+        }
+    }
+
+    fn handle_account_key(&mut self, key: KeyEvent) {
+        let code = key.code;
+        let vim = self.vim_mode;
+
+        match code {
+            KeyCode::Tab => {
+                self.focus_field((self.account_field + 1) % 4);
+                return;
+            }
+            KeyCode::BackTab => {
+                self.focus_field((self.account_field + 3) % 4);
+                return;
+            }
+            KeyCode::Up | KeyCode::Down => {
+                let delta = if code == KeyCode::Up { 3 } else { 1 };
+                self.focus_field((self.account_field + delta) % 4);
+                return;
+            }
+            _ => {}
+        }
+
+        if self.account_field == 3 {
+            match code {
+                KeyCode::Char(' ') => self.autologin = !self.autologin,
+                KeyCode::Char('y') | KeyCode::Char('Y') => self.autologin = true,
+                KeyCode::Char('n') | KeyCode::Char('N') => self.autologin = false,
+                KeyCode::Enter => match self.credentials_error() {
+                    None => {
+                        self.error = None;
+                        self.step = Step::GuiAsk;
+                    }
+                    Some((field, message)) => {
+                        self.account_field = field;
+                        self.error = Some(message);
+                    }
+                },
+                KeyCode::Esc | KeyCode::Char('h') => {
+                    self.step = if self.want_usb {
+                        Step::UsbSelect
+                    } else {
+                        Step::UsbAsk
+                    };
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // vim navigation between fields while in normal mode
+        if vim
+            && self
+                .account_input()
+                .map(|input| input.mode == Mode::Normal)
+                .unwrap_or(false)
+        {
+            match code {
+                KeyCode::Char('j') => {
+                    self.focus_field((self.account_field + 1) % 4);
+                    return;
+                }
+                KeyCode::Char('k') => {
+                    self.focus_field((self.account_field + 3) % 4);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        let outcome = self
+            .account_input_mut()
+            .map(|input| input.handle(key, vim))
+            .unwrap_or(Outcome::Handled);
+
+        match outcome {
+            Outcome::Submit => {
+                if self.account_field < 2 {
+                    self.focus_field(self.account_field + 1);
+                } else {
+                    self.focus_field(3);
+                }
+            }
+            Outcome::Cancel => {
+                self.step = if self.want_usb {
+                    Step::UsbSelect
+                } else {
+                    Step::UsbAsk
+                };
+            }
+            Outcome::Handled => {}
+        }
+    }
+}
+
+/// Collapse duplicate paths: keep every failure and only the newest
+/// success per path. Input and output are newest-first.
+pub fn dedupe_extractions(entries: Vec<registry::Extraction>) -> Vec<registry::Extraction> {
+    let mut successful: Vec<String> = Vec::new();
+    entries
+        .into_iter()
+        .filter(|entry| {
+            if entry.success {
+                if successful.contains(&entry.path) {
+                    return false;
+                }
+                successful.push(entry.path.clone());
+            }
+            true
+        })
+        .collect()
+}
+
+/// Insert every missing language preset; existing names are kept.
+fn restore_presets(registry: &registry::Registry) -> usize {
+    let existing: Vec<String> = registry
+        .profiles()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|profile| profile.name.to_lowercase())
+        .collect();
+    let mut added = 0;
+    for preset in profiles::PRESETS {
+        let name = preset.name();
+        if existing.iter().any(|existing| *existing == name.to_lowercase()) {
+            continue;
+        }
+        let Ok(id) = registry.add_profile(&name) else {
+            continue;
+        };
+        for (key, _) in DEFAULT_KEYS {
+            if let Some(value) = registry.setting(key) {
+                let _ = registry.set_profile_setting(id, key, &value);
+            }
+        }
+        let _ = registry.set_profile_setting(id, "default_disk", preset.disk);
+        let _ = registry.set_profile_setting(id, "default_ram", preset.ram);
+        let _ = registry.set_profile_setting(id, "default_packages", preset.packages);
+        added += 1;
+    }
+    added
+}
+
+/// Where new VMs are stored by default (per platform).
+pub fn default_vm_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("silicone-box")
+            .join("vms");
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        return PathBuf::from(appdata).join("silicone-box").join("vms");
+    }
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("share"))
+        })
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("silicone-box").join("vms")
+}
+
+fn cwd() -> PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// Resolve a user supplied path to an absolute path (tilde expanded).
+fn absolute_path(raw: &str, base: &Path) -> Option<PathBuf> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let expanded = if raw == "~" {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(raw))
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join(rest))
+            .unwrap_or_else(|| PathBuf::from(raw))
+    } else {
+        PathBuf::from(raw)
+    };
+    let path = if expanded.is_absolute() {
+        expanded
+    } else {
+        base.join(expanded)
+    };
+    Some(path.canonicalize().unwrap_or(path))
+}
+
+/// Directories/files under the typed prefix, like nvim's wildmenu.
+/// Starts at the root when the input is empty.
+fn host_completions(input: &str, base: &Path) -> Vec<String> {
+    // expand ~ the same way the path inputs do
+    let expanded;
+    let input = if input == "~" || input.starts_with("~/") {
+        expanded = match std::env::var_os("HOME") {
+            Some(home) => format!("{}{}", PathBuf::from(home).display(), &input[1..]),
+            None => input.to_string(),
+        };
+        expanded.as_str()
+    } else {
+        input
+    };
+    let (dir, prefix) = if input.is_empty() {
+        (PathBuf::from("/"), String::new())
+    } else if input.ends_with('/') {
+        (PathBuf::from(input), String::new())
+    } else {
+        let path = Path::new(input);
+        let dir = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let prefix = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        (dir, prefix)
+    };
+    let dir = if dir.is_absolute() { dir } else { base.join(dir) };
+
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with(&prefix) {
+                return None;
+            }
+            let path = dir.join(&name);
+            Some(format!(
+                "{}{}",
+                path.display(),
+                if path.is_dir() { "/" } else { "" }
+            ))
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out.truncate(8);
+    out
+}
+
+/// Normalize one pasted inject entry: trim, drop quotes, turn `file://`
+/// URIs into plain paths and decode their `%XX` escapes.
+fn clean_pasted_path(raw: &str) -> String {
+    let raw = raw.trim().trim_matches(['\'', '"']);
+    match raw.strip_prefix("file://") {
+        Some(uri) => percent_decode(uri),
+        None => raw.to_string(),
+    }
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                    out.push(byte);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parse a comma/newline separated list of host paths.
+pub fn parse_inject_items(input: &str) -> Vec<InjectItem> {
+    let mut out: Vec<InjectItem> = Vec::new();
+    for raw in input.split([',', '\n']) {
+        let raw = raw.trim().trim_matches(['\'', '"']);
+        if raw.is_empty() {
+            continue;
+        }
+        let meta = std::fs::metadata(raw).ok();
+        let is_dir = meta
+            .as_ref()
+            .map(|meta| meta.is_dir())
+            .unwrap_or_else(|| raw.ends_with('/'));
+        let path = raw.trim_end_matches('/').to_string();
+        if !out.iter().any(|item| item.path == path) {
+            out.push(InjectItem {
+                path,
+                is_dir,
+                exists: meta.is_some(),
+            });
+        }
+    }
+    out
+}
+
+/// Normalize an absolute path inside the VM; rejects `..`.
+fn normalize_vm_path(path: &str) -> Option<String> {
+    if !path.starts_with('/') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return None,
+            part => parts.push(part),
+        }
+    }
+    Some(format!("/{}", parts.join("/")))
+}
+
+/// Parse `pacman -Qu` output ("name old -> new") into package names.
+pub fn parse_update_names(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Packages with pending updates: pacman -Qu, or checkupdates when the
+/// sync database is stale or read-only.
+fn check_pacman_updates() -> Result<Vec<String>, String> {
+    let mut errors: Vec<String> = Vec::new();
+    for (program, args) in [("pacman", &["-Qu"][..]), ("checkupdates", &[][..])] {
+        match Command::new(program).args(args).output() {
+            Ok(out) => {
+                let names = parse_update_names(&String::from_utf8_lossy(&out.stdout));
+                // checkupdates exits 2 when there is nothing to update
+                if out.status.success()
+                    || !names.is_empty()
+                    || (program == "checkupdates" && out.status.code() == Some(2))
+                {
+                    return Ok(names);
+                }
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                if !err.is_empty() {
+                    errors.push(format!("{program}: {err}"));
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    if errors.is_empty() {
+        Err("No pacman on this computer - updates cannot be checked.".into())
+    } else {
+        Err(errors.join(" | "))
+    }
+}
+
+/// Newest Arch ISO published on the mirror.
+fn fetch_latest_iso_date() -> Result<String, String> {
+    let out = Command::new("curl")
+        .args(["-fsSL", "--max-time", "20", generate::MIRROR_ISO_LISTING])
+        .output()
+        .map_err(|err| format!("curl is not available: {err}"))?;
+    if !out.status.success() {
+        return Err(format!("could not reach the mirror ({})", out.status));
+    }
+    generate::latest_iso_date(&String::from_utf8_lossy(&out.stdout))
+        .ok_or_else(|| "no Arch ISO found in the mirror listing".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn temp_registry(name: &str) -> (registry::Registry, PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "silicon-box-{name}-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        (registry::Registry::open_at(&path).unwrap(), path)
+    }
+
+    #[test]
+    fn presets_seed_into_a_registry() {
+        let (registry, path) = temp_registry("presets");
+        registry.set_setting("default_user", "sibox").unwrap();
+        assert_eq!(restore_presets(&registry), profiles::PRESETS.len());
+        let saved = registry.profiles().unwrap();
+        assert_eq!(saved.len(), profiles::PRESETS.len());
+
+        let rust = saved
+            .iter()
+            .find(|profile| profile.name == "Rust (recommended)")
+            .unwrap();
+        assert_eq!(
+            registry.profile_setting(rust.id, "default_ram"),
+            Some("8".into())
+        );
+        assert_eq!(
+            registry.profile_setting(rust.id, "default_packages"),
+            Some("rustup".into())
+        );
+        // the other defaults are copied from Generic Default
+        assert_eq!(
+            registry.profile_setting(rust.id, "default_user"),
+            Some("sibox".into())
+        );
+
+        // a second run adds nothing
+        assert_eq!(restore_presets(&registry), 0);
+        drop(registry);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn choosing_a_profile_prefills_the_wizard() {
+        let (registry, path) = temp_registry("prefill");
+        registry.set_setting("default_disk", "20").unwrap();
+        let id = registry.add_profile("Rust").unwrap();
+        registry.set_profile_setting(id, "default_disk", "30").unwrap();
+        registry.set_profile_setting(id, "default_ram", "8").unwrap();
+        registry
+            .set_profile_setting(id, "default_packages", "rustup")
+            .unwrap();
+
+        let mut app = App::with_registry(vec![], Some(registry));
+        app.start_new_vm();
+        assert_eq!(app.step, Step::ProfileSelect);
+        let index = app
+            .profiles
+            .iter()
+            .position(|profile| profile.id == id)
+            .unwrap()
+            + 1;
+        app.choose_profile(index);
+        assert_eq!(app.step, Step::DiskSize);
+        assert_eq!(app.disk_input, "30");
+        assert_eq!(app.memory_input, "8");
+        assert_eq!(app.packages_input, "rustup");
+
+        // Generic Default goes back to the plain settings
+        app.choose_profile(0);
+        assert_eq!(app.disk_input, "20");
+        assert_eq!(app.memory_input, INITIAL_RAM);
+        drop(app);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn duplicate_profile_names_offer_versions() {
+        let (registry, path) = temp_registry("conflict");
+        let mut app = App::with_registry(vec![], Some(registry));
+        app.profile_name_input = "Rust".into();
+        app.profile_seed = ProfileSeed::Generic;
+        app.submit_profile_name();
+        assert_eq!(app.step, Step::Defaults);
+        assert_eq!(app.profiles.len(), 1);
+        let first = app.profiles[0].id;
+
+        // names collide case-insensitively
+        app.profile_name_input = "rust".into();
+        app.submit_profile_name();
+        assert_eq!(app.step, Step::ProfileConflict);
+        assert_eq!(app.conflict_version_name(), "rust v2");
+        app.resolve_profile_conflict(false);
+        assert_eq!(app.profiles.len(), 2);
+        assert!(app.profiles.iter().any(|profile| profile.name == "rust v2"));
+
+        // overwrite keeps the original profile
+        app.profile_name_input = "Rust".into();
+        app.submit_profile_name();
+        app.resolve_profile_conflict(true);
+        assert_eq!(app.profiles.len(), 2);
+        assert_eq!(app.defaults_profile, Some(first));
+        drop(app);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn maps_installer_output_to_stages() {
+        assert_eq!(stage_for_line(Job::Install, ">> creating vm.qcow2 (10G)"), Some(0));
+        assert_eq!(stage_for_line(Job::Install, ">> extracting kernel and initrd"), Some(1));
+        assert_eq!(stage_for_line(Job::Install, ">> booting the installer VM"), Some(2));
+        assert_eq!(stage_for_line(Job::Install, "### [guest] partitioning"), Some(3));
+        assert_eq!(stage_for_line(Job::Install, "### [guest] pacstrap"), Some(4));
+        assert_eq!(stage_for_line(Job::Install, "### [guest] target setup"), Some(5));
+        assert_eq!(stage_for_line(Job::Install, "### [target] opencode"), Some(6));
+        assert_eq!(stage_for_line(Job::Install, "### [target] rust toolchain"), None);
+        assert_eq!(stage_for_line(Job::Install, ">> install finished"), None);
+
+        assert_eq!(stage_for_line(Job::Expand, ">> growing vm.qcow2 to 20G"), Some(0));
+        assert_eq!(stage_for_line(Job::Expand, "### [guest] filesystem"), Some(4));
+        assert_eq!(stage_for_line(Job::Expand, "### EXPAND_OK"), None);
+
+        assert_eq!(stage_for_line(Job::EditNet, ">> extracting kernel and initrd"), Some(0));
+        assert_eq!(stage_for_line(Job::EditNet, ">> booting the appliance VM"), Some(1));
+        assert_eq!(stage_for_line(Job::EditNet, "### [guest] firewall"), Some(2));
+        assert_eq!(stage_for_line(Job::EditNet, "### EDIT_NET_OK"), None);
+
+        assert_eq!(
+            stage_for_line(Job::UpdateIso, ">> downloading the new Arch ISO"),
+            Some(0)
+        );
+        assert_eq!(
+            stage_for_line(Job::UpdateIso, ">> swapping in the new ISO"),
+            Some(1)
+        );
+        assert_eq!(stage_for_line(Job::UpdateIso, ">> update finished"), None);
+
+        assert_eq!(stage_for_line(Job::Install, "random noise"), None);
+    }
+
+    #[test]
+    fn imported_paths_are_absolute() {
+        let dir = std::env::temp_dir().join(format!("silicon-box-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let image = dir.join("vm.qcow2");
+        std::fs::write(&image, b"QFI\xfb").unwrap();
+
+        let resolved = absolute_path("vm.qcow2", &dir).unwrap();
+        assert!(resolved.is_absolute());
+        assert_eq!(resolved, image.canonicalize().unwrap());
+
+        // an absolute path works from anywhere
+        let from_elsewhere = absolute_path(image.to_str().unwrap(), Path::new("/")).unwrap();
+        assert_eq!(from_elsewhere, image.canonicalize().unwrap());
+
+        // missing paths still resolve absolute, but do not exist
+        let missing = absolute_path("missing.qcow2", &dir).unwrap();
+        assert!(missing.is_absolute());
+        assert!(!missing.exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn completes_host_paths() {
+        let dir = std::env::temp_dir().join(format!("silicon-box-comp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("usr")).unwrap();
+        fs::write(dir.join("usr-file"), "").unwrap();
+
+        let completions = host_completions(&format!("{}/us", dir.display()), &dir);
+        assert!(completions.iter().any(|c| c.ends_with("usr/")));
+        assert!(completions.iter().any(|c| c.ends_with("usr-file")));
+
+        // trailing slash lists the (empty) directory
+        let completions = host_completions(&format!("{}/usr/", dir.display()), &dir);
+        assert!(completions.is_empty());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn inject_paste_separates_files_with_commas() {
+        let mut app = App::with_registry(vec![], None);
+        app.step = Step::InjectPaths;
+
+        app.handle_paste("/home/a.png\n/home/b.png\n");
+        assert_eq!(app.inject_input, "/home/a.png, /home/b.png, ");
+
+        // pasting more keeps the entries separated
+        app.handle_paste("/home/c.png");
+        assert_eq!(
+            app.inject_input,
+            "/home/a.png, /home/b.png, /home/c.png, "
+        );
+
+        // a paste of junk changes nothing
+        let before = app.inject_input.clone();
+        app.handle_paste(" \n ");
+        assert_eq!(app.inject_input, before);
+    }
+
+    #[test]
+    fn inject_paste_decodes_file_uris() {
+        let mut app = App::with_registry(vec![], None);
+        app.step = Step::InjectPaths;
+
+        app.handle_paste("file:///tmp/my%20file.txt\n'/tmp/other file.txt'");
+        assert_eq!(app.inject_input, "/tmp/my file.txt, /tmp/other file.txt, ");
+
+        // plain paths with % are left alone
+        app.inject_input.clear();
+        app.handle_paste("/tmp/50%off");
+        assert_eq!(app.inject_input, "/tmp/50%off, ");
+    }
+
+    #[test]
+    fn inject_completion_targets_the_last_segment() {
+        let dir = std::env::temp_dir().join(format!("silicon-box-inject-comp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("usr")).unwrap();
+        fs::write(dir.join("usr-file"), "").unwrap();
+
+        let first = format!("{}/first", dir.display());
+        let mut app = App::with_registry(vec![], None);
+        app.step = Step::InjectPaths;
+        app.inject_input = format!("{first}, {}/us", dir.display());
+        app.refresh_completions();
+        assert!(app.completions.iter().any(|c| c.ends_with("usr/")));
+
+        // accepting a folder keeps the earlier entry and keeps completing
+        let index = app
+            .completions
+            .iter()
+            .position(|c| c.ends_with("usr/"))
+            .unwrap();
+        app.completion_index = index;
+        app.accept_completion();
+        assert_eq!(app.inject_input, format!("{first}, {}/usr/", dir.display()));
+
+        // accepting a file appends the separator for the next path
+        app.inject_input = format!("{}/us", dir.display());
+        app.refresh_completions();
+        let index = app
+            .completions
+            .iter()
+            .position(|c| c.ends_with("usr-file"))
+            .unwrap();
+        app.completion_index = index;
+        app.accept_completion();
+        assert_eq!(
+            app.inject_input,
+            format!("{}/usr-file, ", dir.display())
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn dedupes_but_keeps_failures() {
+        let entry = |id, path: &str, success| registry::Extraction {
+            id,
+            path: path.to_string(),
+            dest: "out".to_string(),
+            success,
+        };
+        // newest first
+        let entries = vec![
+            entry(4, "/a", true),
+            entry(3, "/a", false),
+            entry(2, "/a", true),
+            entry(1, "/b", true),
+        ];
+        let deduped = dedupe_extractions(entries);
+        assert_eq!(
+            deduped.iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![4, 3, 1]
+        );
+    }
+
+    #[test]
+    fn net_mode_keys_roundtrip() {
+        for mode in NetMode::ALL {
+            assert_eq!(NetMode::from_key(mode.key()), Some(mode));
+        }
+        assert_eq!(NetMode::from_key("bogus"), None);
+    }
+
+    #[test]
+    fn conflict_offers_the_next_free_version() {
+        let mut app = App::new(vec![]);
+        app.profiles = vec![
+            registry::ProfileRecord {
+                id: 1,
+                name: "Rust (min)".into(),
+            },
+            registry::ProfileRecord {
+                id: 2,
+                name: "Rust (min) v2".into(),
+            },
+        ];
+        app.profile_conflict = Some(ProfileConflict {
+            name: "Rust (min)".into(),
+            existing: 1,
+            seed: ProfileSeed::Generic,
+        });
+        assert_eq!(app.conflict_version_name(), "Rust (min) v3");
+    }
+
+    #[test]
+    fn seed_cycles_through_generic_profiles_and_empty() {
+        let mut app = App::new(vec![]);
+        app.profiles = vec![registry::ProfileRecord {
+            id: 7,
+            name: "Go (min)".into(),
+        }];
+        app.profile_seed = ProfileSeed::Generic;
+        app.cycle_seed(true);
+        assert_eq!(app.profile_seed, ProfileSeed::Profile(7));
+        app.cycle_seed(true);
+        assert_eq!(app.profile_seed, ProfileSeed::Empty);
+        app.cycle_seed(true);
+        assert_eq!(app.profile_seed, ProfileSeed::Generic);
+        app.cycle_seed(false);
+        assert_eq!(app.profile_seed, ProfileSeed::Empty);
+    }
+
+    #[test]
+    fn sanitizes_ansi_and_progress() {
+        assert_eq!(sanitize("\x1b[32mOK\x1b[0m"), "OK");
+        assert_eq!(sanitize("pkg  10%\rpkg 100%"), "pkg 100%");
+        assert_eq!(sanitize("bell\x07"), "bell");
+    }
+
+    #[test]
+    fn vim_modes_on_account_screen() {
+        let mut app = App::new(vec![]);
+        app.step = Step::Account;
+        app.vim_mode = true;
+        assert_eq!(app.username.mode, Mode::Insert);
+
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.username.mode, Mode::Normal);
+
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.account_field, 1);
+        assert_eq!(app.password.mode, Mode::Normal);
+
+        app.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(app.account_field, 0);
+
+        app.handle_key(key(KeyCode::Char('i')));
+        assert_eq!(app.username.mode, Mode::Insert);
+
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.account_field, 1);
+    }
+
+    #[test]
+    fn passwords_are_validated() {
+        let mut app = App::new(vec![]);
+        app.username = TextInput::new("root");
+        assert!(app.credentials_error().is_some());
+        app.username = TextInput::new("opencode");
+        app.password = TextInput::new("");
+        assert!(app.credentials_error().is_some());
+        app.password = TextInput::new("secret");
+        app.root_password = TextInput::new("secret");
+        assert!(app.credentials_error().is_none());
+    }
+
+    #[test]
+    fn parses_pacman_update_lines() {
+        assert_eq!(
+            parse_update_names("git 2.45.0-1 -> 2.46.0-1\ncurl 8.7-1 -> 8.8-1\n"),
+            vec!["git".to_string(), "curl".to_string()]
+        );
+        assert!(parse_update_names("").is_empty());
+    }
+
+    #[test]
+    fn compares_iso_dates() {
+        let mut app = App::new(vec![]);
+        app.iso_latest_date = Some("2026.12.01".into());
+        app.iso_local_date = Some("2026.12.01".into());
+        assert!(!app.can_download_iso());
+        app.iso_local_date = Some("2026.11.01".into());
+        assert!(app.can_download_iso());
+        app.iso_local_date = None;
+        assert!(app.can_download_iso());
+        app.iso_latest_date = None;
+        assert!(!app.can_download_iso());
+    }
+
+    #[test]
+    fn iso_folder_edit_moves_the_iso() {
+        let dir = std::env::temp_dir().join(format!("silicon-box-iso-move-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let from = dir.join("from");
+        let to = dir.join("to");
+        fs::create_dir_all(&from).unwrap();
+        fs::write(from.join(generate::ISO_NAME), "iso").unwrap();
+
+        let mut app = App::new(vec![]);
+        app.registry = None;
+        app.move_iso_between(&from, &to);
+        assert!(to.join(generate::ISO_NAME).is_file());
+        assert!(!from.join(generate::ISO_NAME).exists());
+        assert!(app.notice.unwrap().contains("Moved the Arch ISO"));
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn iso_removal_prompt_answers() {
+        let dir = std::env::temp_dir().join(format!("silicon-box-iso-prompt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("archlinux-x86_64.iso.old-2026.12.22");
+        fs::write(&old, "").unwrap();
+
+        let mut app = App::new(vec![]);
+        app.registry = None;
+        app.step = Step::Done;
+        app.iso_removal_prompt = Some(old.clone());
+
+        // n keeps the file and clears the prompt
+        app.handle_key(key(KeyCode::Char('n')));
+        assert!(old.exists());
+        assert!(app.iso_removal_prompt.is_none());
+        assert!(app.notice.as_ref().unwrap().contains("will not be used again"));
+
+        // y deletes it
+        let old2 = dir.join("archlinux-x86_64.iso.old-2026.12.23");
+        fs::write(&old2, "").unwrap();
+        app.iso_removal_prompt = Some(old2.clone());
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(!old2.exists());
+        assert!(app.iso_removal_prompt.is_none());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

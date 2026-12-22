@@ -1,0 +1,8 @@
+[package]
+name = "silicon-box"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ratatui = "0.29"
+rusqlite = { version = "0.32", features = ["bundled"] }

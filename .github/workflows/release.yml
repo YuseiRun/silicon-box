@@ -4,10 +4,13 @@ name: Release
 # tag and GitHub release (skipped when the tag already exists), then build and
 # attach the standard binaries and the bundled (QEMU included) Linux tarball.
 # Bump the version in Cargo.toml to cut a new release.
+# Can also be started by hand from the Actions tab (Run workflow); a manual
+# run on a branch other than main only verifies the tests.
 
 on:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -39,6 +42,8 @@ jobs:
   create-release:
     name: Create release
     needs: verify
+    # a manual run may pick another branch: only main cuts a release
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.version.outputs.tag }}

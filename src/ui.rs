@@ -2,7 +2,9 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{
+        Block, BorderType, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph, Wrap,
+    },
     Frame,
 };
 
@@ -13,9 +15,8 @@ use crate::{
     },
     generate,
     input::{Mode, TextInput},
-    profiles,
-    theme,
     packages::{PackageCheck, Source},
+    profiles, theme,
 };
 
 const SIDEBAR_WIDTH: u16 = 32;
@@ -99,9 +100,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Step::VmMenu => draw_vm_menu(frame, app, body),
         Step::ExpandSize => draw_expand(frame, app, body),
         _ => {
-            let cols =
-                Layout::horizontal([Constraint::Min(30), Constraint::Length(SIDEBAR_WIDTH)])
-                    .split(body);
+            let cols = Layout::horizontal([Constraint::Min(30), Constraint::Length(SIDEBAR_WIDTH)])
+                .split(body);
             match app.step {
                 Step::DiskSize => draw_disk_size(frame, app, cols[0]),
                 Step::RamSize => draw_ram(frame, app, cols[0]),
@@ -112,12 +112,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 Step::GuiAsk => draw_gui_ask(frame, app, cols[0]),
                 Step::EditorAsk => draw_editor_ask(frame, app, cols[0]),
                 Step::ToolSelect => draw_tool_select(frame, app, cols[0]),
+                Step::ToolAdd => draw_tool_add(frame, app, cols[0]),
                 Step::Packages => draw_packages(frame, app, cols[0]),
                 Step::FileName => draw_filename(frame, app, cols[0]),
                 Step::Nickname => draw_nickname(frame, app, cols[0]),
                 Step::EditNickname => draw_edit_nickname(frame, app, cols[0]),
                 Step::ConnectScript => draw_connect_script(frame, app, cols[0]),
                 Step::Confirm => draw_confirm(frame, app, cols[0]),
+                Step::DeleteVm => draw_delete_vm(frame, app, cols[0]),
+                Step::ConfirmDelete => draw_confirm_delete(frame, app, cols[0]),
                 Step::EditMenu => draw_edit_menu(frame, app, cols[0]),
                 Step::EditUsb => draw_edit_usb(frame, app, cols[0]),
                 Step::EditNet => draw_edit_net(frame, app, cols[0]),
@@ -359,11 +362,17 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         Step::ProfileName => "type a name   Tab: start from   Enter: save   h/Esc: back",
         Step::ProfileConflict => "o: overwrite   v: add a version   Esc: back",
         Step::VmMenu => "j/k: choose   Enter: select   h/Esc: back",
+        Step::DeleteVm => "j/k: choose   Enter: select   h/Esc: back",
+        Step::ConfirmDelete => "y: delete   n/Esc: cancel",
         Step::ImportPath => "type a path   Tab: complete   Enter: import   h/Esc: back",
         Step::RelinkPath => "type the new path   Enter: reconnect   h/Esc: back",
-        Step::ExtractPath => "type a path   Up/Down: history   Tab: focus   Ctrl-E: command   Enter: next",
+        Step::ExtractPath => {
+            "type a path   Up/Down: history   Tab: focus   Ctrl-E: command   Enter: next"
+        }
         Step::ExtractDest => "type a path   Tab: complete   Enter: extract   h/Esc: back",
-        Step::ExtractCommand => "Enter: save for this VM   Ctrl-G: all VMs   Ctrl-D: reset   Esc: cancel",
+        Step::ExtractCommand => {
+            "Enter: save for this VM   Ctrl-G: all VMs   Ctrl-D: reset   Esc: cancel"
+        }
         Step::InjectPaths => "type paths   Tab: complete   Enter: check / continue   h/Esc: back",
         Step::InjectDest => "type a path   Enter: inject   h/Esc: back",
         Step::DiskSize => "Enter: next   Esc: quit   Ctrl-U: clear",
@@ -372,7 +381,8 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         Step::UsbAsk => "y/n   h/Esc: back",
         Step::GuiAsk => "y/n   h/Esc: back",
         Step::EditorAsk => "j/k: choose   Enter: next   h/Esc: back",
-        Step::ToolSelect => "j/k: choose   Enter: next   h/Esc: back",
+        Step::ToolSelect => "j/k: choose   a: add a package   Enter: next   h/Esc: back",
+        Step::ToolAdd => "type a package   Enter: add   h/Esc: back",
         Step::UsbSelect => "j/k: move   Space: toggle   Enter: done   h/Esc: back",
         Step::Account => "Tab/j/k: field   i/Enter: edit   Space: reveal   Esc: normal/back",
         Step::Packages => "type packages   Enter: check / continue   h/Esc: back",
@@ -497,7 +507,13 @@ fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
     let rows = Layout::vertical([
         Constraint::Length(4),
         Constraint::Min(1),
-        Constraint::Length(if app.confirm_remove.is_some() { 5 } else { 0 }),
+        Constraint::Length(if app.confirm_remove.is_some() {
+            5
+        } else if app.notice.is_some() {
+            1
+        } else {
+            0
+        }),
     ])
     .split(area);
 
@@ -530,7 +546,9 @@ fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
                 ListItem::new(Line::from(vec![
                     Span::styled(
                         format!("{:<20} ", vm.name),
-                        Style::default().fg(theme::theme().error).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(theme::theme().error)
+                            .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
                         format!("{}  (not found - recommend removing)", vm.path.display()),
@@ -580,12 +598,24 @@ fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
             .wrap(Wrap { trim: false }),
             rows[2],
         );
+    } else if let Some(notice) = &app.notice {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                notice.clone(),
+                Style::default().fg(theme::theme().success),
+            )))
+            .wrap(Wrap { trim: false }),
+            rows[2],
+        );
     }
 }
 
 fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
     let rows = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).split(area);
-    frame.render_widget(Paragraph::new(vec![heading("Settings"), Line::from("")]), rows[0]);
+    frame.render_widget(
+        Paragraph::new(vec![heading("Settings"), Line::from("")]),
+        rows[0],
+    );
 
     let items = vec![
         ListItem::new("Set defaults"),
@@ -595,10 +625,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
             "Keyboard mode: {}",
             if app.vim_mode { "Vim" } else { "Regular" }
         )),
-        ListItem::new(format!(
-            "Banner: {}",
-            if app.banner { "on" } else { "off" }
-        )),
+        ListItem::new(format!("Banner: {}", if app.banner { "on" } else { "off" })),
         ListItem::new("Back"),
     ];
     let list = List::new(items)
@@ -749,7 +776,10 @@ fn draw_defaults(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(
         Paragraph::new(vec![
             heading(&format!("Defaults - {}", app.defaults_scope_name())),
-            Line::from(Span::styled("Values pre-filled in the New VM wizard.", dim())),
+            Line::from(Span::styled(
+                "Values pre-filled in the New VM wizard.",
+                dim(),
+            )),
         ]),
         rows[0],
     );
@@ -801,10 +831,7 @@ fn draw_defaults(frame: &mut Frame, app: &App, area: Rect) {
         )));
     }
     push_error(&mut status, app);
-    frame.render_widget(
-        Paragraph::new(status).wrap(Wrap { trim: false }),
-        rows[2],
-    );
+    frame.render_widget(Paragraph::new(status).wrap(Wrap { trim: false }), rows[2]);
 }
 
 fn draw_default_edit(frame: &mut Frame, app: &App, area: Rect) {
@@ -900,7 +927,11 @@ fn draw_profiles(frame: &mut Frame, app: &App, area: Rect) {
     let rows = Layout::vertical([
         Constraint::Length(3),
         Constraint::Min(1),
-        Constraint::Length(if app.confirm_profile_remove.is_some() { 3 } else { 0 }),
+        Constraint::Length(if app.confirm_profile_remove.is_some() {
+            3
+        } else {
+            0
+        }),
         Constraint::Length(2),
     ])
     .split(area);
@@ -969,10 +1000,7 @@ fn draw_profiles(frame: &mut Frame, app: &App, area: Rect) {
         )));
     }
     push_error(&mut status, app);
-    frame.render_widget(
-        Paragraph::new(status).wrap(Wrap { trim: false }),
-        rows[3],
-    );
+    frame.render_widget(Paragraph::new(status).wrap(Wrap { trim: false }), rows[3]);
 }
 
 fn draw_profile_name(frame: &mut Frame, app: &App, area: Rect) {
@@ -1050,6 +1078,7 @@ fn draw_vm_menu(frame: &mut Frame, app: &App, area: Rect) {
         ListItem::new("Edit    - expand, USB, connectivity, memory, nickname"),
         ListItem::new("Extract - copy a file or folder out of the VM"),
         ListItem::new("Inject  - send files or folders into the VM"),
+        ListItem::new("Delete  - remove it from the list or delete its files"),
         ListItem::new("Back"),
     ];
     let list = List::new(items)
@@ -1233,7 +1262,10 @@ fn draw_extract_path(frame: &mut Frame, app: &App, area: Rect) {
             };
             lines.push(Line::from(vec![
                 Span::styled(if selected { "> " } else { "  " }, accent()),
-                Span::styled(mark, Style::default().fg(color).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    mark,
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(format!(" {}  ->  {}", entry.path, entry.dest), row_style),
             ]));
         }
@@ -1245,7 +1277,11 @@ fn draw_extract_path(frame: &mut Frame, app: &App, area: Rect) {
         Line::from(""),
         Line::from(vec![
             Span::styled(
-                if app.extract_input_focus { "  > " } else { "    " },
+                if app.extract_input_focus {
+                    "  > "
+                } else {
+                    "    "
+                },
                 accent(),
             ),
             Span::styled(
@@ -1327,7 +1363,9 @@ fn draw_extract_command(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
         heading("Extract command"),
         Line::from(""),
-        Line::from("Runs as root in the appliance. Variables: $SRC, $OUT, $IMAGE_NAME, $EXTRACT_PATH"),
+        Line::from(
+            "Runs as root in the appliance. Variables: $SRC, $OUT, $IMAGE_NAME, $EXTRACT_PATH",
+        ),
         Line::from(""),
         Line::from(vec![
             Span::styled("  > ", accent()),
@@ -1587,16 +1625,14 @@ fn input_spans(
     let len = display.len().min(max);
 
     // visual selection, or the cursor char in normal mode
-    let highlight = input
-        .selection()
-        .or_else(|| {
-            if input.mode == Mode::Normal && len > 0 {
-                let cursor = input.cursor.min(len - 1);
-                Some((cursor, cursor + 1))
-            } else {
-                None
-            }
-        });
+    let highlight = input.selection().or_else(|| {
+        if input.mode == Mode::Normal && len > 0 {
+            let cursor = input.cursor.min(len - 1);
+            Some((cursor, cursor + 1))
+        } else {
+            None
+        }
+    });
 
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut i = 0;
@@ -1678,13 +1714,16 @@ fn draw_account(frame: &mut Frame, app: &mut App, area: Rect) {
             )),
         }
         if index == 1 || index == 2 {
-            let shown =
-                (index == 1 && app.show_password) || (index == 2 && app.show_root_password);
+            let shown = (index == 1 && app.show_password) || (index == 2 && app.show_root_password);
             let eye_x = row.x + 2 + LABEL_W as u16 + VALUE_W as u16 + 1;
             spans.push(Span::raw(" "));
             spans.push(Span::styled(
                 "[👁]",
-                Style::default().fg(if shown { theme::theme().success } else { theme::theme().muted }),
+                Style::default().fg(if shown {
+                    theme::theme().success
+                } else {
+                    theme::theme().muted
+                }),
             ));
             app.eye_hits[index - 1] = Some(Rect::new(eye_x, y, 4, 1));
         }
@@ -1693,10 +1732,7 @@ fn draw_account(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let mode = format!("-- {} --", app.current_mode().label());
     frame.render_widget(
-        Paragraph::new(Span::styled(
-            mode,
-            accent().add_modifier(Modifier::BOLD),
-        )),
+        Paragraph::new(Span::styled(mode, accent().add_modifier(Modifier::BOLD))),
         rows[2],
     );
 
@@ -1802,7 +1838,9 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
         .border_style(dim())
         .title(" Summary ");
     frame.render_widget(
-        Paragraph::new(lines).block(block).wrap(Wrap { trim: false }),
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
         area,
     );
 }
@@ -1884,13 +1922,22 @@ fn draw_editor_ask(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_tool_select(frame: &mut Frame, app: &App, area: Rect) {
-    let rows = Layout::vertical([Constraint::Length(3), Constraint::Min(1)]).split(area);
+    let rows = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(1),
+        Constraint::Length(2),
+    ])
+    .split(area);
     frame.render_widget(
         Paragraph::new(vec![
             heading("Step 9/12 - AI coding tool"),
             Line::from(""),
             Line::from(Span::styled(
-                "Only tools available in pacman or the AUR are listed.",
+                if app.tools_loading {
+                    "Checking which tools are available in pacman/AUR..."
+                } else {
+                    "Unavailable tools can still be selected - the installer skips them if they fail."
+                },
                 dim(),
             )),
         ]),
@@ -1904,9 +1951,15 @@ fn draw_tool_select(frame: &mut Frame, app: &App, area: Rect) {
             let source = match tool.source {
                 Source::Official => "repo",
                 Source::Aur => "AUR",
-                _ => "?",
+                Source::Unknown => "custom",
+                Source::NotFound => "not found",
             };
-            ListItem::new(format!("{:<24} {} ({source})", tool.label, tool.package))
+            let item = ListItem::new(format!("{:<24} {} ({source})", tool.label, tool.package));
+            if tool.available {
+                item
+            } else {
+                item.style(Style::default().fg(theme::theme().error))
+            }
         })
         .collect();
     let list = List::new(items)
@@ -1919,6 +1972,47 @@ fn draw_tool_select(frame: &mut Frame, app: &App, area: Rect) {
         .highlight_symbol("> ");
     let mut state = ListState::default().with_selected(Some(app.tool_index));
     frame.render_stateful_widget(list, rows[1], &mut state);
+
+    if let Some(tool) = app.tools.get(app.tool_index) {
+        if !tool.available && !app.tools_loading {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    format!(
+                        "{} was not found - open an issue: https://github.com/YuseiRun/silicon-box/issues",
+                        tool.package
+                    ),
+                    Style::default().fg(theme::theme().input),
+                )))
+                .wrap(Wrap { trim: false }),
+                rows[2],
+            );
+        }
+    }
+}
+
+fn draw_tool_add(frame: &mut Frame, app: &App, area: Rect) {
+    let mut lines = vec![
+        heading("Add an AI coding tool"),
+        Line::from(""),
+        Line::from("Package name to install in the VM (pacman or AUR):"),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  > ", accent()),
+            Span::styled(
+                format!("{}_", app.tool_add_input),
+                Style::default()
+                    .fg(theme::theme().input)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "If it cannot be installed inside the VM it is skipped with a warning.",
+            dim(),
+        )),
+    ];
+    push_error(&mut lines, app);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
 
 fn draw_packages(frame: &mut Frame, app: &App, area: Rect) {
@@ -1992,10 +2086,7 @@ fn draw_nickname(frame: &mut Frame, app: &App, area: Rect) {
     if app.nickname_input.is_empty() {
         lines.push(Line::from(vec![
             Span::styled("  > ", accent()),
-            Span::styled(
-                app.script_name.trim_end_matches(".sh").to_string(),
-                dim(),
-            ),
+            Span::styled(app.script_name.trim_end_matches(".sh").to_string(), dim()),
             Span::styled("_", Style::default().add_modifier(Modifier::BOLD)),
             Span::styled("  (default: launch script name)", dim()),
         ]));
@@ -2040,10 +2131,7 @@ fn draw_connect_script(frame: &mut Frame, app: &App, area: Rect) {
         Paragraph::new(vec![
             heading("Connect a launch script"),
             Line::from(""),
-            Line::from(Span::styled(
-                "Boot scripts found in the VM folder:",
-                dim(),
-            )),
+            Line::from(Span::styled("Boot scripts found in the VM folder:", dim())),
         ]),
         rows[0],
     );
@@ -2076,13 +2164,84 @@ fn draw_connect_script(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_stateful_widget(list, rows[1], &mut state);
 }
 
+fn draw_delete_vm(frame: &mut Frame, app: &App, area: Rect) {
+    let rows = Layout::vertical([Constraint::Length(3), Constraint::Min(1)]).split(area);
+    let name = app.selected_vm_name();
+    frame.render_widget(
+        Paragraph::new(vec![
+            heading("Delete VM"),
+            Line::from(""),
+            Line::from(
+                app.found_vm
+                    .as_ref()
+                    .map(|(path, _)| path.display().to_string())
+                    .unwrap_or_default(),
+            ),
+        ]),
+        rows[0],
+    );
+
+    let items = vec![
+        ListItem::new("Remove from Silicon-box (keep the files)"),
+        ListItem::new(format!("Delete all files associated with {name}")),
+        ListItem::new("Back"),
+    ];
+    let list = List::new(items)
+        .highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(theme::theme().accent)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("> ");
+    let mut state = ListState::default().with_selected(Some(app.delete_index));
+    frame.render_stateful_widget(list, rows[1], &mut state);
+}
+
+fn draw_confirm_delete(frame: &mut Frame, app: &App, area: Rect) {
+    let name = app.selected_vm_name();
+    let mut lines = vec![heading("Are you sure?"), Line::from("")];
+    if app.delete_files {
+        lines.push(Line::from(format!("Delete {name} and all of its files?")));
+        if let Some((path, _)) = &app.found_vm {
+            lines.push(Line::from(Span::styled(
+                format!("{} and the files next to it", path.display()),
+                dim(),
+            )));
+        }
+        lines.push(Line::from(Span::styled(
+            "This cannot be undone.",
+            Style::default().fg(theme::theme().error),
+        )));
+    } else {
+        lines.push(Line::from(format!("Remove {name} from Silicon-box?")));
+        lines.push(Line::from(Span::styled(
+            "Only the list entry is removed, the files stay on disk.",
+            dim(),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled("[y]", accent().add_modifier(Modifier::BOLD)),
+        Span::raw(" yes     "),
+        Span::styled("[n]", accent().add_modifier(Modifier::BOLD)),
+        Span::raw(" no"),
+    ]));
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
 fn draw_confirm(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
         heading("Ready to build"),
         Line::from(""),
+        recap_line("Folder", &app.wizard_vm_dir().display().to_string()),
         recap_line(
             "Disk",
-            &format!("{} GiB  ({})", app.disk_gib.unwrap_or(10), generate::DISK),
+            &format!(
+                "{} GiB  ({})",
+                app.disk_gib.unwrap_or(10),
+                app.wizard_disk_name()
+            ),
         ),
         recap_line("RAM", &format!("{} GiB", app.memory_gib.unwrap_or(4))),
         recap_line("Network", app.net_mode().label()),
@@ -2093,12 +2252,18 @@ fn draw_confirm(frame: &mut Frame, app: &App, area: Rect) {
         lines.push(recap_line("USB", "none"));
     } else {
         for (i, device) in selected.iter().enumerate() {
-            lines.push(recap_line(if i == 0 { "USB" } else { "" }, &device.display()));
+            lines.push(recap_line(
+                if i == 0 { "USB" } else { "" },
+                &device.display(),
+            ));
         }
     }
 
     lines.push(recap_line("User", &app.username.value));
-    lines.push(recap_line("User password", &mask(&app.password.value, false)));
+    lines.push(recap_line(
+        "User password",
+        &mask(&app.password.value, false),
+    ));
     lines.push(recap_line(
         "Root password",
         &mask(&app.root_password.value, false),
@@ -2109,7 +2274,11 @@ fn draw_confirm(frame: &mut Frame, app: &App, area: Rect) {
     ));
     lines.push(recap_line(
         "GUI tools",
-        if app.gui { "yes (weston headless)" } else { "no" },
+        if app.gui {
+            "yes (weston headless)"
+        } else {
+            "no"
+        },
     ));
     lines.push(recap_line("Editor", Editor::ALL[app.editor_index].label()));
     let tool = app
@@ -2129,7 +2298,10 @@ fn draw_confirm(frame: &mut Frame, app: &App, area: Rect) {
     if app.packages.is_empty() {
         lines.push(recap_line("Packages", "none"));
     } else {
-        lines.push(Line::from(Span::styled(format!("{:<16}", "Packages"), dim())));
+        lines.push(Line::from(Span::styled(
+            format!("{:<16}", "Packages"),
+            dim(),
+        )));
         for package in &app.packages {
             lines.push(package_line(package));
         }
@@ -2197,10 +2369,13 @@ fn draw_installing(frame: &mut Frame, app: &App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         )
         .ratio(ratio)
-        .label(match spinner {
-            Some(frame) => format!("{:.0}%  {frame}", ratio * 100.0),
-            None => format!("{:.0}%", ratio * 100.0),
-        });
+        .label(Span::styled(
+            match spinner {
+                Some(frame) => format!("{:.0}%  {frame}", ratio * 100.0),
+                None => format!("{:.0}%", ratio * 100.0),
+            },
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
     frame.render_widget(gauge, rows[0]);
 
     let mut stage_lines = Vec::new();
@@ -2252,11 +2427,12 @@ fn draw_installing(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_done(frame: &mut Frame, app: &App, area: Rect) {
-    let result = app
+    let result = app.install.as_ref().and_then(|state| state.result.as_ref());
+    let job = app
         .install
         .as_ref()
-        .and_then(|state| state.result.as_ref());
-    let job = app.install.as_ref().map(|state| state.job).unwrap_or(Job::Install);
+        .map(|state| state.job)
+        .unwrap_or(Job::Install);
     let mut lines = Vec::new();
 
     match result {
@@ -2271,7 +2447,10 @@ fn draw_done(frame: &mut Frame, app: &App, area: Rect) {
                 lines.push(Line::from(""));
                 lines.push(Line::from(vec![
                     Span::styled("Boot it with: ", dim()),
-                    Span::styled("./run-vm.sh", accent().add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        format!("./{}", app.wizard_launch_script()),
+                        accent().add_modifier(Modifier::BOLD),
+                    ),
                 ]));
                 lines.push(Line::from(""));
                 lines.push(Line::from(Span::styled(
@@ -2320,9 +2499,22 @@ fn draw_done(frame: &mut Frame, app: &App, area: Rect) {
             };
             lines.push(Line::from(Span::styled(
                 title,
-                Style::default().fg(theme::theme().error).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme::theme().error)
+                    .add_modifier(Modifier::BOLD),
             )));
             lines.push(Line::from(err.clone()));
+            if job == Job::Install {
+                if app.install_disk_removed {
+                    lines.push(Line::from(Span::styled(
+                        "The incomplete VM disk was removed.",
+                        dim(),
+                    )));
+                }
+                if let Some(path) = &app.install_log_saved {
+                    lines.push(recap_line("Log", &path.display().to_string()));
+                }
+            }
             if job == Job::Extract {
                 lines.push(Line::from(""));
                 lines.push(Line::from(Span::styled(
@@ -2339,6 +2531,21 @@ fn draw_done(frame: &mut Frame, app: &App, area: Rect) {
                 for line in state.log.iter().rev().take(8).rev() {
                     lines.push(Line::from(Span::styled(line.clone(), dim())));
                 }
+            }
+            if app.confirm_delete_scripts {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    "Delete the generated scripts?",
+                    Style::default()
+                        .fg(theme::theme().input)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                lines.push(Line::from(vec![
+                    Span::styled("[y]", accent().add_modifier(Modifier::BOLD)),
+                    Span::raw(" delete them     "),
+                    Span::styled("[n]", accent().add_modifier(Modifier::BOLD)),
+                    Span::raw(" keep them"),
+                ]));
             }
         }
         None => {
@@ -2385,7 +2592,11 @@ fn draw_done(frame: &mut Frame, app: &App, area: Rect) {
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "Esc: exit   any other key: back to the menu",
+        if app.confirm_delete_scripts {
+            "y/n: answer the question above"
+        } else {
+            "Esc: exit   any other key: back to the menu"
+        },
         dim(),
     )));
 
@@ -2446,6 +2657,7 @@ mod tests {
             Step::GuiAsk,
             Step::EditorAsk,
             Step::ToolSelect,
+            Step::ToolAdd,
             Step::Packages,
             Step::FileName,
             Step::Confirm,
@@ -2530,7 +2742,22 @@ mod tests {
 
     #[test]
     fn menu_steps_render() {
-        for step in [Step::List, Step::Settings, Step::Updates, Step::VmMenu, Step::Defaults, Step::DefaultEdit, Step::ConnectScript, Step::Themes, Step::Profiles, Step::ProfileSelect, Step::ProfileName, Step::ProfileConflict] {
+        for step in [
+            Step::List,
+            Step::Settings,
+            Step::Updates,
+            Step::VmMenu,
+            Step::DeleteVm,
+            Step::ConfirmDelete,
+            Step::Defaults,
+            Step::DefaultEdit,
+            Step::ConnectScript,
+            Step::Themes,
+            Step::Profiles,
+            Step::ProfileSelect,
+            Step::ProfileName,
+            Step::ProfileConflict,
+        ] {
             let mut app = app_at(step);
             app.vms.clear();
             let text = render(&mut app);
@@ -2650,7 +2877,10 @@ mod tests {
     #[test]
     fn banner_rotates_and_hides() {
         let text = |line: Line| -> String {
-            line.spans.iter().map(|span| span.content.to_string()).collect()
+            line.spans
+                .iter()
+                .map(|span| span.content.to_string())
+                .collect()
         };
 
         assert!(text(banner_line(3000, 100)).contains("star on Github"));

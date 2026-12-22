@@ -187,7 +187,8 @@ impl Registry {
             "DELETE FROM profile_settings WHERE profile_id = ?1",
             params![id],
         )?;
-        self.conn.execute("DELETE FROM profiles WHERE id = ?1", params![id])?;
+        self.conn
+            .execute("DELETE FROM profiles WHERE id = ?1", params![id])?;
         Ok(())
     }
 
@@ -317,14 +318,21 @@ mod tests {
 
     #[test]
     fn stores_and_removes_vms() {
-        let path = std::env::temp_dir().join(format!("silicon-box-registry-{}.db", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("silicon-box-registry-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let registry = Registry::open_at(&path).unwrap();
 
-        registry.add_vm("test-vm", Path::new("/tmp/test-vm.qcow2")).unwrap();
-        registry.add_vm("other", Path::new("/tmp/other.qcow2")).unwrap();
+        registry
+            .add_vm("test-vm", Path::new("/tmp/test-vm.qcow2"))
+            .unwrap();
+        registry
+            .add_vm("other", Path::new("/tmp/other.qcow2"))
+            .unwrap();
         // same path updates the name instead of duplicating
-        registry.add_vm("renamed", Path::new("/tmp/test-vm.qcow2")).unwrap();
+        registry
+            .add_vm("renamed", Path::new("/tmp/test-vm.qcow2"))
+            .unwrap();
 
         let vms = registry.vms().unwrap();
         assert_eq!(vms.len(), 2);
@@ -368,7 +376,8 @@ mod tests {
 
     #[test]
     fn stores_profiles() {
-        let path = std::env::temp_dir().join(format!("silicon-box-profiles-{}.db", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("silicon-box-profiles-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let registry = Registry::open_at(&path).unwrap();
 
@@ -378,10 +387,20 @@ mod tests {
         assert_eq!(registry.profiles().unwrap().len(), 2);
         assert_eq!(registry.profile_id_by_name("rust (MIN)"), Some(rust));
 
-        registry.copy_settings_to_profile(None, rust, &["default_disk"]).unwrap();
-        registry.set_profile_setting(rust, "default_ram", "4").unwrap();
-        assert_eq!(registry.profile_setting(rust, "default_disk"), Some("10".into()));
-        assert_eq!(registry.profile_setting(rust, "default_ram"), Some("4".into()));
+        registry
+            .copy_settings_to_profile(None, rust, &["default_disk"])
+            .unwrap();
+        registry
+            .set_profile_setting(rust, "default_ram", "4")
+            .unwrap();
+        assert_eq!(
+            registry.profile_setting(rust, "default_disk"),
+            Some("10".into())
+        );
+        assert_eq!(
+            registry.profile_setting(rust, "default_ram"),
+            Some("4".into())
+        );
         assert_eq!(registry.profile_setting(java, "default_disk"), None);
 
         registry.remove_profile(rust).unwrap();
@@ -394,7 +413,8 @@ mod tests {
 
     #[test]
     fn stores_settings() {
-        let path = std::env::temp_dir().join(format!("silicon-box-settings-{}.db", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("silicon-box-settings-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let registry = Registry::open_at(&path).unwrap();
 

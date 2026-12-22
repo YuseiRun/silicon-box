@@ -45,7 +45,8 @@ mod tests {
 
     #[test]
     fn reads_virtual_size_and_finds_vm() {
-        let dir = std::env::temp_dir().join(format!("silicon-box-disk-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("silicon-box-disk-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
@@ -66,7 +67,8 @@ mod tests {
 
     #[test]
     fn ignores_non_qcow2_files() {
-        let dir = std::env::temp_dir().join(format!("silicon-box-disk-test2-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("silicon-box-disk-test2-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("notes.txt"), "hi").unwrap();

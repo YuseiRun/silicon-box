@@ -94,15 +94,13 @@ pub struct Options {
     pub gui: bool,
     pub editor: Editor,
     pub tool: Option<PackageCheck>,
+    /// file name of the VM disk (new VMs use their nickname)
+    pub disk_name: String,
     /// where the Arch ISO is kept (templates look there first)
     pub iso_dir: PathBuf,
 }
 
-pub fn generate(
-    options: &Options,
-    usbs: &[&UsbDevice],
-    out: &Path,
-) -> io::Result<Vec<PathBuf>> {
+pub fn generate(options: &Options, usbs: &[&UsbDevice], out: &Path) -> io::Result<Vec<PathBuf>> {
     // ---- run-vm.sh -------------------------------------------------------
     // written by write_run_script() below, together with vm.conf
 
@@ -110,6 +108,10 @@ pub fn generate(
     let mut extra_packages = String::new();
     if !usbs.is_empty() {
         extra_packages.push_str(" usbutils libusb");
+    }
+    if options.net.needs_network() {
+        // wireless tooling: iwd is enabled in the target setup
+        extra_packages.push_str(" iwd wireless-regdb linux-firmware");
     }
     if options.gui {
         // headless GUI testing: weston's headless backend + software GL
@@ -188,9 +190,11 @@ sudo -u {user} -H /home/{user}/.opencode/bin/opencode --version
         .replace("@RESOLV_FIX@", resolv_fix)
         .replace("@TARGET_SETUP@", &target);
 
+    // the QEMU name follows the disk: NICKNAME.qcow2 -> NICKNAME
+    let vm_name = disk_stem(&options.disk_name);
     let install = INSTALL_TEMPLATE
-        .replace("@VM_NAME@", VM_NAME)
-        .replace("@DISK@", DISK)
+        .replace("@VM_NAME@", vm_name)
+        .replace("@DISK@", &options.disk_name)
         .replace("@DISK_SIZE@", &format!("{}G", options.disk_gib))
         .replace("@ISO_NAME@", ISO_NAME)
         .replace("@ISO_URL@", ISO_URL)
@@ -205,7 +209,7 @@ sudo -u {user} -H /home/{user}/.opencode/bin/opencode --version
         &options.script_name,
         options.net,
         usbs,
-        DISK,
+        &options.disk_name,
         options.memory_gib,
     )?);
     let path = out.join("install-vm.sh");
@@ -215,9 +219,14 @@ sudo -u {user} -H /home/{user}/.opencode/bin/opencode --version
     Ok(written)
 }
 
+/// QEMU name for a disk file: `my-vm.qcow2` -> `my-vm`.
+fn disk_stem(disk: &str) -> &str {
+    disk.strip_suffix(".qcow2").unwrap_or(disk)
+}
+
 fn run_qemu_lines(net: NetMode, usbs: &[&UsbDevice], disk: &str, memory_gib: u64) -> Vec<String> {
     let mut lines = vec![
-        format!("-name {VM_NAME}"),
+        format!("-name {}", disk_stem(disk)),
         "-enable-kvm".to_string(),
         "-cpu host".to_string(),
         format!("-m {memory_gib}G"),
@@ -242,12 +251,10 @@ fn run_qemu_lines(net: NetMode, usbs: &[&UsbDevice], disk: &str, memory_gib: u64
 }
 
 pub fn build_run_script(net: NetMode, usbs: &[&UsbDevice], disk: &str, memory_gib: u64) -> String {
-    RUN_TEMPLATE
-        .replace("@VM_NAME@", VM_NAME)
-        .replace(
-            "@QEMU_ARGS@",
-            &run_qemu_lines(net, usbs, disk, memory_gib).join(" \\\n  "),
-        )
+    RUN_TEMPLATE.replace("@VM_NAME@", disk_stem(disk)).replace(
+        "@QEMU_ARGS@",
+        &run_qemu_lines(net, usbs, disk, memory_gib).join(" \\\n  "),
+    )
 }
 
 /// Write a launch script (and `vm.conf`, which remembers the settings).
@@ -340,12 +347,7 @@ pub fn read_run_config(dir: &Path) -> RunConfig {
                 .filter(|path| {
                     !matches!(
                         path.file_name().and_then(|name| name.to_str()),
-                        Some(
-                            "install-vm.sh"
-                                | "expand-vm.sh"
-                                | "edit-net-vm.sh"
-                                | "extract-vm.sh"
-                        )
+                        Some("install-vm.sh" | "expand-vm.sh" | "edit-net-vm.sh" | "extract-vm.sh")
                     )
                 })
                 .collect();
@@ -362,9 +364,7 @@ pub fn read_run_config(dir: &Path) -> RunConfig {
             // appliance scripts all boot the ISO
             source = candidates.into_iter().find(|path| {
                 active_text(path)
-                    .map(|text| {
-                        text.contains("qemu-system-x86_64") && !text.contains("-cdrom")
-                    })
+                    .map(|text| text.contains("qemu-system-x86_64") && !text.contains("-cdrom"))
                     .unwrap_or(false)
             });
         }
@@ -427,9 +427,8 @@ pub fn set_run_script(dir: &Path, script: &str) -> io::Result<()> {
     let disk = fs::read_to_string(dir.join("vm.conf"))
         .ok()
         .and_then(|text| {
-            text.lines().find_map(|line| {
-                line.strip_prefix("disk=").map(|value| value.to_string())
-            })
+            text.lines()
+                .find_map(|line| line.strip_prefix("disk=").map(|value| value.to_string()))
         })
         .unwrap_or_default();
     fs::write(
@@ -483,13 +482,22 @@ fn hex_id(value: &str) -> String {
 }
 
 /// Generate `edit-net-vm.sh`: rewrites the guest firewall offline.
-pub fn generate_edit_net(disk: &str, net: NetMode, iso_dir: &Path, out: &Path) -> io::Result<PathBuf> {
+pub fn generate_edit_net(
+    disk: &str,
+    net: NetMode,
+    iso_dir: &Path,
+    out: &Path,
+) -> io::Result<PathBuf> {
     let rules = match net {
         NetMode::InternetAndLan => "flush ruleset",
         NetMode::InternetOnly | NetMode::None => INTERNET_ONLY_RULES.trim_end(),
         NetMode::LanOnly => LAN_ONLY_RULES.trim_end(),
     };
-    let enable = if net == NetMode::InternetAndLan { "0" } else { "1" };
+    let enable = if net == NetMode::InternetAndLan {
+        "0"
+    } else {
+        "1"
+    };
 
     let guest = EDIT_NET_GUEST_TEMPLATE
         .replace("@NFT_RULES@", rules)
@@ -697,7 +705,11 @@ pub fn iso_build_date(path: &Path) -> Option<String> {
     }
 
     // ARCH_202612 style label: only the month is known
-    let output = Command::new("blkid").args(["-o", "value", "-s", "LABEL"]).arg(path).output().ok()?;
+    let output = Command::new("blkid")
+        .args(["-o", "value", "-s", "LABEL"])
+        .arg(path)
+        .output()
+        .ok()?;
     let label = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let rest = label.strip_prefix("ARCH_")?;
     if rest.len() != 6 || !rest.chars().all(|c| c.is_ascii_digit()) {
@@ -814,7 +826,12 @@ pub fn generate_update_iso(iso_dir: &Path, old_path: &Path) -> io::Result<PathBu
 }
 
 /// Generate `expand-vm.sh` for an existing VM image.
-pub fn generate_expand(disk: &str, total_gib: u64, iso_dir: &Path, out: &Path) -> io::Result<PathBuf> {
+pub fn generate_expand(
+    disk: &str,
+    total_gib: u64,
+    iso_dir: &Path,
+    out: &Path,
+) -> io::Result<PathBuf> {
     let script = EXPAND_TEMPLATE
         .replace("@VM_NAME@", VM_NAME)
         .replace("@DISK@", disk)
@@ -924,12 +941,14 @@ mod tests {
                 name: "opencode".into(),
                 source: Source::Official,
             }),
+            disk_name: "vm.qcow2".into(),
             iso_dir: default_iso_dir(),
         }
     }
 
     fn out_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("silicon-box-test-{}-{name}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("silicon-box-test-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -957,6 +976,9 @@ mod tests {
         assert!(install.contains("nftables.service"));
         assert!(install.contains("10G"));
         assert!(install.contains("iwd.service"));
+        // the service is enabled, so the package must be installed too
+        assert!(install.contains(" iwd "));
+        assert!(install.contains("linux-firmware"));
         assert!(install.contains("--autologin opencode"));
         assert!(install.contains("hunter2"));
 
@@ -980,6 +1002,7 @@ mod tests {
         let install = fs::read_to_string(dir.join("install-vm.sh")).unwrap();
         assert!(!install.contains("nftables.service"));
         assert!(!install.contains("iwd.service"));
+        assert!(!install.contains(" iwd "));
         assert!(!install.contains("--autologin"));
 
         fs::remove_dir_all(&dir).unwrap();
@@ -1215,8 +1238,14 @@ mod tests {
 
     #[test]
     fn script_names_are_unique() {
-        assert_eq!(default_script_name(10, NetMode::InternetOnly), "run-10GB-I.sh");
-        assert_eq!(default_script_name(8, NetMode::InternetAndLan), "run-8GB-A.sh");
+        assert_eq!(
+            default_script_name(10, NetMode::InternetOnly),
+            "run-10GB-I.sh"
+        );
+        assert_eq!(
+            default_script_name(8, NetMode::InternetAndLan),
+            "run-8GB-A.sh"
+        );
         assert_eq!(default_script_name(8, NetMode::LanOnly), "run-8GB-L.sh");
         assert_eq!(default_script_name(8, NetMode::None), "run-8GB-N.sh");
 
@@ -1230,11 +1259,53 @@ mod tests {
     }
 
     #[test]
+    fn disk_and_qemu_name_follow_the_nickname() {
+        let dir = out_dir("nickname");
+        let mut opts = options(NetMode::None);
+        opts.disk_name = "rust-vm.qcow2".into();
+        opts.script_name = "run-10GB-N.sh".into();
+        generate(&opts, &[], &dir).unwrap();
+
+        let install = fs::read_to_string(dir.join("install-vm.sh")).unwrap();
+        assert!(install.contains("DISK=rust-vm.qcow2"));
+        assert!(install.contains("-name rust-vm-install"));
+        assert!(!install.contains("DISK=vm.qcow2"));
+
+        let run = fs::read_to_string(dir.join("run-10GB-N.sh")).unwrap();
+        assert!(run.contains("-name rust-vm"));
+        assert!(run.contains("file=rust-vm.qcow2"));
+
+        for (name, content) in [("install.sh", &install), ("run.sh", &run)] {
+            let path = dir.join(name);
+            fs::write(&path, content).unwrap();
+            let out = std::process::Command::new("bash")
+                .args(["-n"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{name} failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn run_config_roundtrip() {
         let dir = out_dir("roundtrip");
         let device = usb();
-        write_run_script(&dir, "run-10GB-L.sh", NetMode::LanOnly, &[&device], "vm.qcow2", 6)
-            .unwrap();
+        write_run_script(
+            &dir,
+            "run-10GB-L.sh",
+            NetMode::LanOnly,
+            &[&device],
+            "vm.qcow2",
+            6,
+        )
+        .unwrap();
 
         let config = read_run_config(&dir);
         assert_eq!(config.net, Some(NetMode::LanOnly));
@@ -1284,7 +1355,10 @@ mod tests {
             );
         };
         check("extract.sh", &script);
-        check("extract-guest.sh", &extract(&script, "SILICONBOX_GUEST_EOF"));
+        check(
+            "extract-guest.sh",
+            &extract(&script, "SILICONBOX_GUEST_EOF"),
+        );
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1409,7 +1483,10 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
             let script = fs::read_to_string(&file).unwrap();
-            assert!(script.contains(&format!("ISO_DIR={}", shell_quote(&iso.display().to_string()))));
+            assert!(script.contains(&format!(
+                "ISO_DIR={}",
+                shell_quote(&iso.display().to_string())
+            )));
             assert!(!script.contains("@ISO_DIR@"));
         }
         fs::remove_dir_all(&dir).unwrap();

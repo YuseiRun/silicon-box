@@ -108,7 +108,11 @@ impl TextInput {
 
     fn clamp_cursor(&mut self) {
         let len = self.len();
-        self.cursor = if len == 0 { 0 } else { self.cursor.min(len - 1) };
+        self.cursor = if len == 0 {
+            0
+        } else {
+            self.cursor.min(len - 1)
+        };
     }
 
     fn word_forward(&self) -> usize {
@@ -400,10 +404,7 @@ mod tests {
     #[test]
     fn enter_and_esc_outcomes() {
         let mut input = TextInput::new("");
-        assert_eq!(
-            input.handle(key(KeyCode::Enter), false),
-            Outcome::Submit
-        );
+        assert_eq!(input.handle(key(KeyCode::Enter), false), Outcome::Submit);
         assert_eq!(input.handle(key(KeyCode::Esc), false), Outcome::Cancel);
     }
 

@@ -18,7 +18,11 @@ pub struct PackageCheck {
 /// Parse a comma separated list into unique, trimmed names.
 pub fn parse(input: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for name in input.split(',').map(str::trim).filter(|name| !name.is_empty()) {
+    for name in input
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
         if !out.iter().any(|existing| existing == name) {
             out.push(name.to_string());
         }
@@ -75,11 +79,12 @@ pub fn check(names: &[String]) -> Vec<PackageCheck> {
         .unwrap_or(false);
 
     let official: Vec<String> = if pacman_available {
-        names
+        let valid: Vec<String> = names
             .iter()
-            .filter(|name| valid_name(name) && in_official(name))
+            .filter(|name| valid_name(name))
             .cloned()
-            .collect()
+            .collect();
+        in_official(&valid)
     } else {
         Vec::new()
     };
@@ -93,38 +98,51 @@ pub fn check(names: &[String]) -> Vec<PackageCheck> {
     assemble(names, &official, pacman_available, &aur)
 }
 
-fn in_official(name: &str) -> bool {
-    Command::new("pacman")
-        .args(["-Si", name])
-        .stdout(Stdio::null())
+/// Names found in the official repos, looked up in one pacman call.
+fn in_official(names: &[String]) -> Vec<String> {
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let Ok(out) = Command::new("pacman")
+        .arg("-Si")
+        .args(names)
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+        .output()
+    else {
+        return Vec::new();
+    };
+    // pacman exits non-zero when some target is missing, but still prints
+    // "Name : <package>" for every one it found
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix("Name"))
+        .filter_map(|rest| rest.trim_start().strip_prefix(':'))
+        .map(|name| name.trim().to_string())
+        .filter(|name| names.iter().any(|asked| asked == name))
+        .collect()
 }
 
 fn aur_lookup(names: &[&String]) -> Vec<String> {
-    names
-        .iter()
-        .filter(|name| {
-            let response = Command::new("curl")
-                .args([
-                    "-fsSG",
-                    "https://aur.archlinux.org/rpc/v5/info",
-                    "--data-urlencode",
-                    &format!("arg[]={name}"),
-                ])
-                .output();
-            match response {
-                Ok(output) if output.status.success() => {
-                    let body = String::from_utf8_lossy(&output.stdout);
-                    body.contains(&format!("\"Name\":\"{name}\""))
-                }
-                _ => false,
-            }
-        })
-        .map(|name| (*name).clone())
-        .collect()
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let mut cmd = Command::new("curl");
+    cmd.args(["-fsSG", "https://aur.archlinux.org/rpc/v5/info"]);
+    for name in names {
+        cmd.args(["--data-urlencode", &format!("arg[]={name}")]);
+    }
+    match cmd.output() {
+        Ok(output) if output.status.success() => {
+            let body = String::from_utf8_lossy(&output.stdout);
+            names
+                .iter()
+                .filter(|name| body.contains(&format!("\"Name\":\"{name}\"")))
+                .map(|name| (*name).clone())
+                .collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 #[cfg(test)]

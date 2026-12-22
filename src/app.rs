@@ -12,9 +12,9 @@ use ratatui::{
 };
 
 use crate::{
-    disk, generate, profiles, theme,
+    disk, generate,
     input::{Mode, Outcome, TextInput},
-    packages, registry,
+    packages, profiles, registry, theme,
     usb::UsbDevice,
 };
 
@@ -32,6 +32,8 @@ pub enum Step {
     ProfileConflict,
     Themes,
     VmMenu,
+    DeleteVm,
+    ConfirmDelete,
     ImportPath,
     RelinkPath,
     ExtractPath,
@@ -48,6 +50,7 @@ pub enum Step {
     GuiAsk,
     EditorAsk,
     ToolSelect,
+    ToolAdd,
     Packages,
     FileName,
     Nickname,
@@ -188,8 +191,8 @@ pub const INITIAL_PASSWORD: &str = "";
 /// `$EXTRACT_PATH` are exported in the appliance.
 pub const DEFAULT_EXTRACT_COMMAND: &str = r#"cp -a "$SRC" "$OUT"/"#;
 
-/// AI coding CLI options, filtered by what actually exists in pacman/AUR.
-pub const TOOL_CANDIDATES: [(&str, &str); 10] = [
+/// AI coding CLI options, checked against pacman/AUR in the background.
+pub const TOOL_CANDIDATES: [(&str, &str); 11] = [
     ("opencode", "opencode"),
     ("Claude Code", "claude-code"),
     ("Kilo CLI", "kilo-cli"),
@@ -200,6 +203,7 @@ pub const TOOL_CANDIDATES: [(&str, &str); 10] = [
     ("Pi", "pi"),
     ("Codex CLI", "codex-cli"),
     ("Gemini/Antigravity CLI", "gemini-cli"),
+    ("Odysseus", "odysseus-ai"),
 ];
 
 #[derive(Clone, Debug)]
@@ -207,6 +211,8 @@ pub struct ToolOption {
     pub label: &'static str,
     pub package: String,
     pub source: packages::Source,
+    /// found in the official repos or the AUR
+    pub available: bool,
 }
 
 /// Where a new profile copies its values from.
@@ -512,6 +518,12 @@ pub struct App {
     pub list_index: usize,
     pub menu_index: usize,
     pub confirm_remove: Option<i64>,
+    /// registry id of the VM opened from the list
+    pub selected_vm: Option<i64>,
+    /// cursor on the Delete VM choice screen
+    pub delete_index: usize,
+    /// true = delete the files too, false = only the registry entry
+    pub delete_files: bool,
     pub vms: Vec<registry::VmRecord>,
     pub registry: Option<registry::Registry>,
     pub import_input: String,
@@ -596,6 +608,12 @@ pub struct App {
     pub packages: Vec<packages::PackageCheck>,
     pub tools: Vec<ToolOption>,
     pub tool_index: usize,
+    /// background pacman/AUR check for the tool list
+    pub tools_loading: bool,
+    pub tools_checked: bool,
+    pub tools_rx: Option<Receiver<Vec<ToolOption>>>,
+    /// package name typed on the "add a tool" screen
+    pub tool_add_input: String,
     pub editor_index: usize,
     pub script_name: String,
     /// suggested name shown (dim) while the input is empty
@@ -609,6 +627,15 @@ pub struct App {
     pub notice: Option<String>,
     pub generated: Option<Vec<PathBuf>>,
     pub install: Option<InstallState>,
+    /// vm.qcow2 existed when the install started; an older image is never
+    /// deleted after a failed create
+    pub install_disk_existed: bool,
+    /// the half-written disk was deleted after the failure
+    pub install_disk_removed: bool,
+    /// log file written after a failed VM creation
+    pub install_log_saved: Option<PathBuf>,
+    /// asking whether the generated scripts should be deleted
+    pub confirm_delete_scripts: bool,
     pub quit: bool,
 }
 
@@ -667,6 +694,9 @@ impl App {
             list_index: 0,
             menu_index: 0,
             confirm_remove: None,
+            selected_vm: None,
+            delete_index: 0,
+            delete_files: false,
             vms,
             registry,
             import_input: String::new(),
@@ -737,6 +767,10 @@ impl App {
             packages: Vec::new(),
             tools: Vec::new(),
             tool_index: 0,
+            tools_loading: false,
+            tools_checked: false,
+            tools_rx: None,
+            tool_add_input: String::new(),
             editor_index: 1, // vim
             script_name: String::new(),
             default_script: String::new(),
@@ -748,6 +782,10 @@ impl App {
             notice: None,
             generated: None,
             install: None,
+            install_disk_existed: false,
+            install_disk_removed: false,
+            install_log_saved: None,
+            confirm_delete_scripts: false,
             quit: false,
         }
     }
@@ -766,7 +804,10 @@ impl App {
     }
 
     pub fn selected_usb_count(&self) -> usize {
-        self.usb_selected.iter().filter(|selected| **selected).count()
+        self.usb_selected
+            .iter()
+            .filter(|selected| **selected)
+            .count()
     }
 
     /// Drain installer messages; switch to the Done screen when it exits.
@@ -786,7 +827,9 @@ impl App {
                         let line = sanitize(&line);
                         if !line.is_empty() {
                             state.log.push(line);
-                            if state.log.len() > 2000 {
+                            // the VM creation log is kept whole: it is
+                            // written to a file when the install fails
+                            if state.job != Job::Install && state.log.len() > 2000 {
                                 state.log.remove(0);
                             }
                         }
@@ -837,6 +880,9 @@ impl App {
                 self.step = Step::ExtractPath;
                 return;
             }
+            if finished_job == Some(Job::Install) && !success {
+                self.cleanup_failed_install();
+            }
             self.step = Step::Done;
             if success {
                 match finished_job {
@@ -848,7 +894,7 @@ impl App {
                             } else {
                                 self.nickname_input.trim().to_string()
                             };
-                            let path = self.vm_dir.join(generate::DISK);
+                            let path = self.wizard_disk_path();
                             let path = path.canonicalize().unwrap_or(path);
                             let _ = registry.add_vm(&name, &path);
                         }
@@ -872,9 +918,130 @@ impl App {
                         let _ = registry.set_iso_old(Some(&old));
                     }
                 }
-                self.iso_local_date =
-                    self.local_iso().and_then(|path| generate::iso_build_date(&path));
+                self.iso_local_date = self
+                    .local_iso()
+                    .and_then(|path| generate::iso_build_date(&path));
             }
+        }
+    }
+
+    /// After a failed VM creation: drop the half-written disk (unless an
+    /// older image was already there) and keep the whole installer log next
+    /// to the VM as NICKNAME.log (NICKNAME-1.log, ... when the name is taken).
+    fn cleanup_failed_install(&mut self) {
+        self.install_disk_removed = false;
+        if !self.install_disk_existed {
+            self.install_disk_removed = std::fs::remove_file(self.wizard_disk_path()).is_ok();
+        }
+        let log = self
+            .install
+            .as_ref()
+            .map(|state| {
+                let mut text = state.log.join("\n");
+                if let Some(Err(err)) = &state.result {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(&format!("error: {err}"));
+                }
+                text
+            })
+            .unwrap_or_default();
+        let path = unique_log_path(&self.wizard_vm_dir(), &self.vm_file_stem());
+        if std::fs::write(&path, format!("{log}\n")).is_ok() {
+            self.install_log_saved = Some(path);
+        }
+        self.confirm_delete_scripts = self
+            .generated
+            .as_ref()
+            .is_some_and(|files| !files.is_empty());
+    }
+
+    /// Nickname of the VM being created, cleaned up for use in a file name.
+    fn vm_file_stem(&self) -> String {
+        sanitize_stem(&self.vm_nickname())
+    }
+
+    /// Nickname of the VM being created (or the script name when it is empty).
+    fn vm_nickname(&self) -> String {
+        if self.nickname_input.trim().is_empty() {
+            self.script_name.trim_end_matches(".sh").to_string()
+        } else {
+            self.nickname_input.trim().to_string()
+        }
+    }
+
+    /// Folder of the VM being created: the VM folder plus the nickname.
+    pub fn wizard_vm_dir(&self) -> PathBuf {
+        self.vm_dir.join(self.vm_file_stem())
+    }
+
+    /// Disk file for a new VM: NICKNAME.qcow2 inside the VM's folder.
+    pub fn wizard_disk_name(&self) -> String {
+        format!("{}.qcow2", self.vm_file_stem())
+    }
+
+    fn wizard_disk_path(&self) -> PathBuf {
+        self.wizard_vm_dir().join(self.wizard_disk_name())
+    }
+
+    /// Launch script of the VM being created, relative to the VM folder.
+    pub fn wizard_launch_script(&self) -> String {
+        let script = if self.script_name.is_empty() {
+            "run-vm.sh".to_string()
+        } else {
+            self.script_name.clone()
+        };
+        format!("{}/{script}", self.vm_file_stem())
+    }
+
+    /// Create the VM's folder, or explain why it cannot be used.
+    fn prepare_vm_dir(&mut self) -> bool {
+        let out = self.wizard_vm_dir();
+        if out.exists() && !out.is_dir() {
+            self.error = Some(format!(
+                "{} is a file, not a folder - use the nickname '{}' or remove it.",
+                out.display(),
+                self.versioned_nickname()
+            ));
+            return false;
+        }
+        match std::fs::create_dir_all(&out) {
+            Ok(()) => {
+                self.error = None;
+                true
+            }
+            Err(err) => {
+                self.error = Some(format!("could not create {}: {err}", out.display()));
+                false
+            }
+        }
+    }
+
+    /// Suggested nickname when the disk name is taken: NICKNAME v1, v2, ...
+    fn versioned_nickname(&self) -> String {
+        let base = self.vm_nickname();
+        let mut n = 1;
+        loop {
+            let candidate = format!("{base} v{n}");
+            let stem = sanitize_stem(&candidate);
+            let folder = self.vm_dir.join(&stem);
+            let disk = folder.join(format!("{stem}.qcow2"));
+            let blocked = disk.exists() || (folder.exists() && !folder.is_dir());
+            if !blocked {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
+    /// Delete the scripts written for this VM after the user said yes.
+    fn delete_generated_scripts(&mut self) {
+        if let Some(files) = self.generated.take() {
+            for file in files {
+                let _ = std::fs::remove_file(file);
+            }
+            self.notice = Some("Scripts deleted.".into());
         }
     }
 
@@ -971,10 +1138,14 @@ impl App {
             editor: Editor::ALL[self.editor_index],
             packages: self.packages.clone(),
             script_name: self.script_name.clone(),
-            tool: self.tools.get(self.tool_index).map(|tool| packages::PackageCheck {
-                name: tool.package.clone(),
-                source: tool.source,
-            }),
+            tool: self
+                .tools
+                .get(self.tool_index)
+                .map(|tool| packages::PackageCheck {
+                    name: tool.package.clone(),
+                    source: tool.source,
+                }),
+            disk_name: self.wizard_disk_name(),
             iso_dir: self.iso_dir.clone(),
         };
         let selected = self.selected_usbs();
@@ -991,9 +1162,8 @@ impl App {
         let dir = path.parent().map(Path::to_path_buf).unwrap_or_else(cwd);
         let config = generate::read_run_config(&dir);
         let Some(name) = config.script else {
-            self.error = Some(
-                "No launch script connected - use Edit -> Connect a launch script.".into(),
-            );
+            self.error =
+                Some("No launch script connected - use Edit -> Connect a launch script.".into());
             return;
         };
         self.error = None;
@@ -1030,6 +1200,7 @@ impl App {
                     let _ = std::env::set_current_dir(dir);
                 }
                 let size = disk::qcow2_virtual_size(&record.path).unwrap_or(0);
+                self.selected_vm = Some(record.id);
                 self.found_vm = Some((record.path, size));
                 self.menu_index = 0;
                 self.step = Step::VmMenu;
@@ -1037,11 +1208,93 @@ impl App {
                 self.confirm_remove = Some(record.id);
             }
         } else {
-            self.import_input.clear();
+            // start where the VM images are saved
+            let _ = std::fs::create_dir_all(&self.vm_dir);
+            let mut start = self.vm_dir.display().to_string();
+            if !start.ends_with('/') {
+                start.push('/');
+            }
+            self.import_input = start;
             self.error = None;
             self.step = Step::ImportPath;
             self.refresh_completions();
         }
+    }
+
+    /// Remove the VM opened from the list, and its files when asked to.
+    fn delete_selected_vm(&mut self) {
+        let Some(id) = self.selected_vm else {
+            self.error = Some("No VM selected.".into());
+            self.step = Step::List;
+            return;
+        };
+        let disk = self.found_vm.as_ref().map(|(path, _)| path.clone());
+        if self.delete_files {
+            if let Some(path) = &disk {
+                let folder = path.parent().map(Path::to_path_buf);
+                // never delete the folder we are standing in
+                if let Some(folder) = &folder {
+                    let here = cwd();
+                    if here == *folder || here.starts_with(folder) {
+                        let _ = std::env::set_current_dir(&self.vm_dir);
+                    }
+                }
+                let _ = std::fs::remove_file(path);
+                if let Some(folder) = folder {
+                    if folder.parent() == Some(self.vm_dir.as_path()) && folder != self.vm_dir {
+                        // a per-VM folder: scripts, logs and disk go together
+                        let _ = std::fs::remove_dir_all(&folder);
+                    } else {
+                        self.remove_vm_logs(&folder, path);
+                    }
+                }
+            }
+        }
+        if let Some(registry) = &self.registry {
+            if let Err(err) = registry.remove_vm(id) {
+                self.error = Some(format!("failed to remove the VM: {err}"));
+                return;
+            }
+        }
+        self.selected_vm = None;
+        self.confirm_remove = None;
+        self.found_vm = None;
+        self.notice = Some(if self.delete_files {
+            "VM and its files deleted.".to_string()
+        } else {
+            "VM removed from the list (the files stay on disk).".to_string()
+        });
+        self.refresh_vms();
+        self.step = Step::List;
+    }
+
+    /// Delete the VM's own logs next to the disk (NICKNAME.log, NICKNAME-N.log).
+    fn remove_vm_logs(&self, folder: &Path, disk: &Path) {
+        let stem = disk
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let Ok(entries) = std::fs::read_dir(folder) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let versioned = name
+                .strip_prefix(&format!("{stem}-"))
+                .and_then(|rest| rest.strip_suffix(".log"))
+                .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+            if name == format!("{stem}.log") || versioned {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    /// Name of the VM opened from the list.
+    pub fn selected_vm_name(&self) -> String {
+        self.selected_vm
+            .and_then(|id| self.vms.iter().find(|vm| vm.id == id))
+            .map(|vm| vm.name.clone())
+            .unwrap_or_else(|| "this VM".to_string())
     }
 
     /// Value of a default key for the running New VM wizard.
@@ -1245,6 +1498,7 @@ impl App {
         if self.profiles.is_empty() {
             self.wizard_profile = None;
             self.apply_profile_to_wizard();
+            self.start_tools_check();
             self.step = Step::DiskSize;
             return;
         }
@@ -1274,6 +1528,8 @@ impl App {
         }
         self.last_profile = self.wizard_profile;
         self.apply_profile_to_wizard();
+        // check the tool list while the rest of the wizard is filled in
+        self.start_tools_check();
         self.step = Step::DiskSize;
     }
 
@@ -1355,8 +1611,11 @@ impl App {
     pub fn conflict_version_name(&self) -> String {
         match &self.profile_conflict {
             Some(conflict) => {
-                let existing: Vec<String> =
-                    self.profiles.iter().map(|profile| profile.name.clone()).collect();
+                let existing: Vec<String> = self
+                    .profiles
+                    .iter()
+                    .map(|profile| profile.name.clone())
+                    .collect();
                 profiles::next_version_name(existing.iter().map(String::as_str), &conflict.name)
             }
             None => String::new(),
@@ -1525,7 +1784,12 @@ impl App {
                 return;
             }
         };
-        self.completions = host_completions(&input, &cwd());
+        // imports start in the VM folder, the other pickers in the cwd
+        let base = match self.step {
+            Step::ImportPath => self.vm_dir.clone(),
+            _ => cwd(),
+        };
+        self.completions = host_completions(&input, &base);
         self.completion_index = 0;
     }
 
@@ -1592,7 +1856,7 @@ impl App {
     }
 
     fn import_vm(&mut self) {
-        let Some(path) = absolute_path(&self.import_input, &cwd()) else {
+        let Some(path) = absolute_path(&self.import_input, &self.vm_dir) else {
             self.error = Some("Enter a path to a .qcow2 file.".into());
             return;
         };
@@ -1665,9 +1929,10 @@ impl App {
             .registry
             .as_ref()
             .and_then(|registry| registry.setting("extract_cmd_global"));
-        let per_vm = self.registry.as_ref().and_then(|registry| {
-            registry.setting(&format!("extract_cmd:{}", vm_path.display()))
-        });
+        let per_vm = self
+            .registry
+            .as_ref()
+            .and_then(|registry| registry.setting(&format!("extract_cmd:{}", vm_path.display())));
         self.extract_command = per_vm
             .or(global)
             .unwrap_or_else(|| DEFAULT_EXTRACT_COMMAND.to_string());
@@ -1790,32 +2055,96 @@ impl App {
         }
     }
 
-    fn load_tools(&mut self) {
-        let names: Vec<String> = TOOL_CANDIDATES
-            .iter()
-            .map(|(_, package)| package.to_string())
-            .collect();
-        let checks = packages::check(&names);
-        self.tools = TOOL_CANDIDATES
-            .iter()
-            .zip(checks)
-            .filter(|(_, check)| {
-                matches!(
-                    check.source,
-                    packages::Source::Official | packages::Source::Aur
-                )
-            })
-            .map(|((label, _), check)| ToolOption {
-                label,
-                package: check.name,
-                source: check.source,
-            })
-            .collect();
+    /// Start the pacman/AUR check for the tool list once, in the background.
+    fn start_tools_check(&mut self) {
+        if self.tools_checked || self.tools_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let names: Vec<String> = TOOL_CANDIDATES
+                .iter()
+                .map(|(_, package)| package.to_string())
+                .collect();
+            let checks = packages::check(&names);
+            let tools: Vec<ToolOption> = TOOL_CANDIDATES
+                .iter()
+                .zip(checks)
+                .map(|((label, _), check)| ToolOption {
+                    available: matches!(
+                        check.source,
+                        packages::Source::Official | packages::Source::Aur
+                    ),
+                    label,
+                    package: check.name,
+                    source: check.source,
+                })
+                .collect();
+            let _ = tx.send(tools);
+        });
+        self.tools_loading = true;
+        self.tools_rx = Some(rx);
+    }
+
+    /// Pick up the tool check result when the background thread is done.
+    pub fn poll_tools(&mut self) {
+        let received = match &self.tools_rx {
+            Some(rx) => match rx.try_recv() {
+                Ok(tools) => Some(tools),
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => None,
+            },
+            None => return,
+        };
+        if let Some(tools) = received {
+            // keep custom entries the user added while the check was running
+            let custom: Vec<ToolOption> = self
+                .tools
+                .drain(..)
+                .filter(|tool| tool.label == "Custom")
+                .collect();
+            self.tools = tools;
+            self.tools.extend(custom);
+            self.pick_default_tool();
+        }
+        self.tools_loading = false;
+        self.tools_checked = true;
+        self.tools_rx = None;
+    }
+
+    fn pick_default_tool(&mut self) {
         let default_tool = self.profile_value("default_tool");
         self.tool_index = default_tool
             .and_then(|name| self.tools.iter().position(|tool| tool.package == name))
             .or_else(|| self.tools.iter().position(|tool| tool.label == "opencode"))
             .unwrap_or(0);
+    }
+
+    fn enter_tool_select(&mut self) {
+        self.start_tools_check();
+        self.step = Step::ToolSelect;
+    }
+
+    /// Add the package typed on the ToolAdd screen to the tool list.
+    fn add_custom_tool(&mut self) {
+        let name = self.tool_add_input.trim().to_string();
+        if !packages::valid_name(&name) {
+            self.error = Some("Invalid package name.".into());
+            return;
+        }
+        if self.tools.iter().any(|tool| tool.package == name) {
+            self.error = Some(format!("{name} is already in the list."));
+            return;
+        }
+        self.tools.push(ToolOption {
+            label: "Custom",
+            package: name,
+            source: packages::Source::Unknown,
+            available: true,
+        });
+        self.tool_index = self.tools.len() - 1;
+        self.tool_add_input.clear();
+        self.error = None;
         self.step = Step::ToolSelect;
     }
 
@@ -1854,7 +2183,11 @@ impl App {
             self.memory_gib = Some(memory);
             self.memory_input = memory.to_string();
         }
-        let size = self.found_vm.as_ref().map(|(_, size)| size >> 30).unwrap_or(10);
+        let size = self
+            .found_vm
+            .as_ref()
+            .map(|(_, size)| size >> 30)
+            .unwrap_or(10);
         self.script_name = config.script.unwrap_or_else(|| {
             let base = generate::default_script_name(size, self.net_mode());
             generate::unique_script_name(&cwd(), &base)
@@ -1979,30 +2312,32 @@ impl App {
                 KeyCode::Down | KeyCode::Char('j') => {
                     self.settings_index = (self.settings_index + 1) % 6;
                 }
-                KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Char('l') => match self.settings_index {
-                    0 => {
-                        self.refresh_profiles();
-                        self.profile_index = 0;
-                        self.confirm_profile_remove = None;
-                        self.profile_conflict = None;
-                        self.notice = None;
-                        self.error = None;
-                        self.step = Step::Profiles;
+                KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Char('l') => {
+                    match self.settings_index {
+                        0 => {
+                            self.refresh_profiles();
+                            self.profile_index = 0;
+                            self.confirm_profile_remove = None;
+                            self.profile_conflict = None;
+                            self.notice = None;
+                            self.error = None;
+                            self.step = Step::Profiles;
+                        }
+                        1 => {
+                            self.refresh_updates();
+                            self.error = None;
+                            self.notice = None;
+                            self.step = Step::Updates;
+                        }
+                        2 => {
+                            self.theme_saved = self.theme_index;
+                            self.step = Step::Themes;
+                        }
+                        3 => self.toggle_vim_mode(),
+                        4 => self.toggle_banner(),
+                        _ => self.step = Step::Start,
                     }
-                    1 => {
-                        self.refresh_updates();
-                        self.error = None;
-                        self.notice = None;
-                        self.step = Step::Updates;
-                    }
-                    2 => {
-                        self.theme_saved = self.theme_index;
-                        self.step = Step::Themes;
-                    }
-                    3 => self.toggle_vim_mode(),
-                    4 => self.toggle_banner(),
-                    _ => self.step = Step::Start,
-                },
+                }
                 KeyCode::Esc | KeyCode::Char('h') => self.step = Step::Start,
                 _ => {}
             },
@@ -2020,8 +2355,8 @@ impl App {
 
             Step::Themes => match code {
                 KeyCode::Up | KeyCode::Char('k') => {
-                    self.theme_index = (self.theme_index + theme::THEMES.len() - 1)
-                        % theme::THEMES.len();
+                    self.theme_index =
+                        (self.theme_index + theme::THEMES.len() - 1) % theme::THEMES.len();
                     theme::set_theme(theme::THEMES[self.theme_index]);
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
@@ -2038,8 +2373,7 @@ impl App {
                 }
                 KeyCode::Enter | KeyCode::Char('l') => {
                     if let Some(registry) = &self.registry {
-                        let _ = registry
-                            .set_setting("theme", theme::THEMES[self.theme_index].name);
+                        let _ = registry.set_setting("theme", theme::THEMES[self.theme_index].name);
                     }
                     self.step = Step::Settings;
                 }
@@ -2161,7 +2495,9 @@ impl App {
                             self.confirm_profile_remove = Some(profile.id);
                         }
                     }
-                    KeyCode::Char('n') | KeyCode::Char('N') if self.confirm_profile_remove.is_none() => {
+                    KeyCode::Char('n') | KeyCode::Char('N')
+                        if self.confirm_profile_remove.is_none() =>
+                    {
                         self.profile_name_input.clear();
                         self.profile_seed = if self.profile_index == 0 {
                             ProfileSeed::Generic
@@ -2244,10 +2580,10 @@ impl App {
 
             Step::VmMenu => match code {
                 KeyCode::Up | KeyCode::Char('k') => {
-                    self.menu_index = (self.menu_index + 4) % 5;
+                    self.menu_index = (self.menu_index + 5) % 6;
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    self.menu_index = (self.menu_index + 1) % 5;
+                    self.menu_index = (self.menu_index + 1) % 6;
                 }
                 KeyCode::Enter | KeyCode::Char('l') => match self.menu_index {
                     0 => self.boot_selected(),
@@ -2274,9 +2610,40 @@ impl App {
                         self.step = Step::InjectPaths;
                         self.refresh_completions();
                     }
+                    4 => {
+                        self.delete_index = 0;
+                        self.error = None;
+                        self.step = Step::DeleteVm;
+                    }
                     _ => self.step = Step::List,
                 },
                 KeyCode::Esc | KeyCode::Char('h') => self.step = Step::List,
+                _ => {}
+            },
+
+            Step::DeleteVm => match code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.delete_index = (self.delete_index + 2) % 3;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.delete_index = (self.delete_index + 1) % 3;
+                }
+                KeyCode::Enter | KeyCode::Char('l') => match self.delete_index {
+                    0 | 1 => {
+                        self.delete_files = self.delete_index == 1;
+                        self.step = Step::ConfirmDelete;
+                    }
+                    _ => self.step = Step::VmMenu,
+                },
+                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::VmMenu,
+                _ => {}
+            },
+
+            Step::ConfirmDelete => match code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => self.delete_selected_vm(),
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    self.step = Step::DeleteVm;
+                }
                 _ => {}
             },
 
@@ -2288,7 +2655,9 @@ impl App {
                 KeyCode::Enter => {
                     let path = absolute_path(&self.relink_input, &cwd());
                     match path {
-                        Some(path) if path.is_file() && disk::qcow2_virtual_size(&path).is_some() => {
+                        Some(path)
+                            if path.is_file() && disk::qcow2_virtual_size(&path).is_some() =>
+                        {
                             if let (Some(id), Some(registry)) =
                                 (self.confirm_remove, &self.registry)
                             {
@@ -2300,8 +2669,7 @@ impl App {
                                         self.step = Step::List;
                                     }
                                     Err(err) => {
-                                        self.error =
-                                            Some(format!("failed to reconnect: {err}"))
+                                        self.error = Some(format!("failed to reconnect: {err}"))
                                     }
                                 }
                             }
@@ -2331,8 +2699,7 @@ impl App {
                         % self.completions.len();
                 }
                 KeyCode::Down if !self.completions.is_empty() => {
-                    self.completion_index =
-                        (self.completion_index + 1) % self.completions.len();
+                    self.completion_index = (self.completion_index + 1) % self.completions.len();
                 }
                 KeyCode::Enter => self.import_vm(),
                 KeyCode::Esc | KeyCode::Char('h') => self.step = Step::List,
@@ -2426,8 +2793,7 @@ impl App {
                         % self.completions.len();
                 }
                 KeyCode::Down if !self.completions.is_empty() => {
-                    self.completion_index =
-                        (self.completion_index + 1) % self.completions.len();
+                    self.completion_index = (self.completion_index + 1) % self.completions.len();
                 }
                 KeyCode::Enter => self.request_extract(),
                 KeyCode::Esc | KeyCode::Char('h') => {
@@ -2465,8 +2831,10 @@ impl App {
                             .as_ref()
                             .map(|(path, _)| path.clone())
                             .unwrap_or_default();
-                        let _ = registry.set_setting("extract_cmd_global", &self.extract_command_input);
-                        let _ = registry.remove_setting(&format!("extract_cmd:{}", vm_path.display()));
+                        let _ =
+                            registry.set_setting("extract_cmd_global", &self.extract_command_input);
+                        let _ =
+                            registry.remove_setting(&format!("extract_cmd:{}", vm_path.display()));
                     }
                     self.extract_command = self.extract_command_input.clone();
                     self.error = None;
@@ -2479,7 +2847,8 @@ impl App {
                             .as_ref()
                             .map(|(path, _)| path.clone())
                             .unwrap_or_default();
-                        let _ = registry.remove_setting(&format!("extract_cmd:{}", vm_path.display()));
+                        let _ =
+                            registry.remove_setting(&format!("extract_cmd:{}", vm_path.display()));
                     }
                     self.load_extract_command();
                     self.error = None;
@@ -2539,7 +2908,8 @@ impl App {
                                 self.step = Step::Done;
                             }
                             Err(err) => {
-                                self.error = Some(format!("failed to save the launch script: {err}"))
+                                self.error =
+                                    Some(format!("failed to save the launch script: {err}"))
                             }
                         }
                     }
@@ -2563,7 +2933,8 @@ impl App {
                 }
                 KeyCode::Enter => {
                     let path = self.found_vm.as_ref().map(|(path, _)| path.clone());
-                    if let Some(record) = self.vms.iter().find(|vm| Some(&vm.path) == path.as_ref()) {
+                    if let Some(record) = self.vms.iter().find(|vm| Some(&vm.path) == path.as_ref())
+                    {
                         let name = self.nickname_input.trim().to_string();
                         if let Some(registry) = &self.registry {
                             let _ = registry.rename_vm(record.id, &name);
@@ -2620,9 +2991,7 @@ impl App {
                                 self.error = None;
                                 self.step = Step::ExpandSize;
                             }
-                            None => {
-                                self.error = Some("No .qcow2 VM found in this folder.".into())
-                            }
+                            None => self.error = Some("No .qcow2 VM found in this folder.".into()),
                         }
                     }
                     1 => {
@@ -2691,8 +3060,7 @@ impl App {
 
             Step::EditNet => match code {
                 KeyCode::Up | KeyCode::Char('k') => {
-                    self.net_index =
-                        (self.net_index + NetMode::ALL.len() - 1) % NetMode::ALL.len();
+                    self.net_index = (self.net_index + NetMode::ALL.len() - 1) % NetMode::ALL.len();
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
                     self.net_index = (self.net_index + 1) % NetMode::ALL.len();
@@ -2740,24 +3108,25 @@ impl App {
                                     .to_string_lossy()
                                     .to_string();
                                 let out = cwd();
-                                match generate::generate_expand(&disk_name, gib, &self.iso_dir, &out) {
+                                match generate::generate_expand(
+                                    &disk_name,
+                                    gib,
+                                    &self.iso_dir,
+                                    &out,
+                                ) {
                                     Ok(file) => {
                                         self.generated = Some(vec![file]);
                                         self.error = None;
-                                        self.install =
-                                            Some(InstallState::start(&out, Job::Expand));
+                                        self.install = Some(InstallState::start(&out, Job::Expand));
                                         self.step = Step::Installing;
                                     }
                                     Err(err) => {
-                                        self.error =
-                                            Some(format!("failed to write script: {err}"))
+                                        self.error = Some(format!("failed to write script: {err}"))
                                     }
                                 }
                             }
                         }
-                        _ => {
-                            self.error = Some("Enter a whole number of GiB (e.g. 20G).".into())
-                        }
+                        _ => self.error = Some("Enter a whole number of GiB (e.g. 20G).".into()),
                     }
                 }
                 KeyCode::Esc | KeyCode::Char('h') => self.step = Step::Start,
@@ -2794,8 +3163,7 @@ impl App {
 
             Step::Network => match code {
                 KeyCode::Up | KeyCode::Char('k') => {
-                    self.net_index =
-                        (self.net_index + NetMode::ALL.len() - 1) % NetMode::ALL.len();
+                    self.net_index = (self.net_index + NetMode::ALL.len() - 1) % NetMode::ALL.len();
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
                     self.net_index = (self.net_index + 1) % NetMode::ALL.len();
@@ -2838,9 +3206,7 @@ impl App {
                     self.usb_cursor = (self.usb_cursor + 1) % self.usb_devices.len();
                 }
                 KeyCode::Char('g') => self.usb_cursor = 0,
-                KeyCode::Char('G') => {
-                    self.usb_cursor = self.usb_devices.len().saturating_sub(1)
-                }
+                KeyCode::Char('G') => self.usb_cursor = self.usb_devices.len().saturating_sub(1),
                 KeyCode::Char(' ') => {
                     if let Some(selected) = self.usb_selected.get_mut(self.usb_cursor) {
                         *selected = !*selected;
@@ -2878,23 +3244,45 @@ impl App {
                 }
                 KeyCode::Char('g') => self.editor_index = 0,
                 KeyCode::Char('G') => self.editor_index = Editor::ALL.len() - 1,
-                KeyCode::Enter | KeyCode::Char('l') => self.load_tools(),
+                KeyCode::Enter | KeyCode::Char('l') => self.enter_tool_select(),
                 KeyCode::Esc | KeyCode::Char('h') => self.step = Step::GuiAsk,
                 _ => {}
             },
 
             Step::ToolSelect => match code {
                 KeyCode::Up | KeyCode::Char('k') if !self.tools.is_empty() => {
-                    self.tool_index =
-                        (self.tool_index + self.tools.len() - 1) % self.tools.len();
+                    self.tool_index = (self.tool_index + self.tools.len() - 1) % self.tools.len();
                 }
                 KeyCode::Down | KeyCode::Char('j') if !self.tools.is_empty() => {
                     self.tool_index = (self.tool_index + 1) % self.tools.len();
                 }
                 KeyCode::Char('g') => self.tool_index = 0,
                 KeyCode::Char('G') => self.tool_index = self.tools.len().saturating_sub(1),
+                KeyCode::Char('a') => {
+                    self.tool_add_input.clear();
+                    self.error = None;
+                    self.step = Step::ToolAdd;
+                }
                 KeyCode::Enter | KeyCode::Char('l') => self.step = Step::Packages,
                 KeyCode::Esc | KeyCode::Char('h') => self.step = Step::GuiAsk,
+                _ => {}
+            },
+
+            Step::ToolAdd => match code {
+                KeyCode::Char('u') if ctrl => {
+                    self.tool_add_input.clear();
+                    self.error = None;
+                }
+                KeyCode::Char(c) if !c.is_control() => {
+                    self.tool_add_input.push(c);
+                    self.error = None;
+                }
+                KeyCode::Backspace => {
+                    self.tool_add_input.pop();
+                    self.error = None;
+                }
+                KeyCode::Enter => self.add_custom_tool(),
+                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::ToolSelect,
                 _ => {}
             },
 
@@ -2944,8 +3332,7 @@ impl App {
                         % self.completions.len();
                 }
                 KeyCode::Down if !self.completions.is_empty() => {
-                    self.completion_index =
-                        (self.completion_index + 1) % self.completions.len();
+                    self.completion_index = (self.completion_index + 1) % self.completions.len();
                 }
                 KeyCode::Enter => {
                     self.completions.clear();
@@ -2956,8 +3343,7 @@ impl App {
                         if items.is_empty() {
                             self.error = Some("Enter at least one file or folder.".into());
                         } else if items.iter().any(|item| !item.exists) {
-                            self.error =
-                                Some("Some paths do not exist - fix them first.".into());
+                            self.error = Some("Some paths do not exist - fix them first.".into());
                         } else {
                             self.error = None;
                         }
@@ -3034,8 +3420,7 @@ impl App {
                 KeyCode::Enter => {
                     if self.nickname_input.trim().is_empty() {
                         // no nickname: use the (already created) script name
-                        self.nickname_input =
-                            self.script_name.trim_end_matches(".sh").to_string();
+                        self.nickname_input = self.script_name.trim_end_matches(".sh").to_string();
                     }
                     self.step = Step::Confirm;
                 }
@@ -3045,12 +3430,26 @@ impl App {
 
             Step::Confirm => match code {
                 KeyCode::Enter | KeyCode::Char('l') => {
-                    let out = self.vm_dir.clone();
-                    let _ = std::fs::create_dir_all(&out);
+                    if !self.prepare_vm_dir() {
+                        return;
+                    }
+                    let out = self.wizard_vm_dir();
+                    let disk = out.join(self.wizard_disk_name());
+                    if disk.exists() {
+                        self.error = Some(format!(
+                            "{} already exists - use the nickname '{}' or delete the old image.",
+                            disk.display(),
+                            self.versioned_nickname()
+                        ));
+                        return;
+                    }
                     match self.write_scripts(&out) {
                         Ok(files) => {
                             self.generated = Some(files);
                             self.error = None;
+                            self.install_disk_existed = disk.exists();
+                            self.install_log_saved = None;
+                            self.confirm_delete_scripts = false;
                             self.install = Some(InstallState::start(&out, Job::Install));
                             self.step = Step::Installing;
                         }
@@ -3058,8 +3457,10 @@ impl App {
                     }
                 }
                 KeyCode::Char('s') => {
-                    let out = self.vm_dir.clone();
-                    let _ = std::fs::create_dir_all(&out);
+                    if !self.prepare_vm_dir() {
+                        return;
+                    }
+                    let out = self.wizard_vm_dir();
                     match self.write_scripts(&out) {
                         Ok(files) => {
                             self.generated = Some(files);
@@ -3076,6 +3477,19 @@ impl App {
             Step::Installing => {}
 
             Step::Done => {
+                if self.confirm_delete_scripts {
+                    match code {
+                        KeyCode::Char('y') | KeyCode::Char('Y') => {
+                            self.delete_generated_scripts();
+                            self.confirm_delete_scripts = false;
+                        }
+                        KeyCode::Char('n') | KeyCode::Char('N') => {
+                            self.confirm_delete_scripts = false;
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
                 if let Some(old) = self.iso_removal_prompt.clone() {
                     match code {
                         KeyCode::Char('y') | KeyCode::Char('Y') => self.remove_old_iso(&old),
@@ -3093,6 +3507,8 @@ impl App {
                             self.error = None;
                             self.notice = None;
                             self.install = None;
+                            self.install_log_saved = None;
+                            self.confirm_delete_scripts = false;
                         }
                     }
                 }
@@ -3140,11 +3556,10 @@ impl App {
                 for c in text.chars() {
                     match c {
                         '\r' => {}
-                        '\n' => {
-                            self.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+                        '\n' => self.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+                        c if !c.is_control() => {
+                            self.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
                         }
-                        c if !c.is_control() => self
-                            .handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)),
                         _ => {}
                     }
                 }
@@ -3283,7 +3698,10 @@ fn restore_presets(registry: &registry::Registry) -> usize {
     let mut added = 0;
     for preset in profiles::PRESETS {
         let name = preset.name();
-        if existing.iter().any(|existing| *existing == name.to_lowercase()) {
+        if existing
+            .iter()
+            .any(|existing| *existing == name.to_lowercase())
+        {
             continue;
         }
         let Ok(id) = registry.add_profile(&name) else {
@@ -3309,12 +3727,12 @@ pub fn default_vm_dir() -> PathBuf {
         return PathBuf::from(home)
             .join("Library")
             .join("Application Support")
-            .join("silicone-box")
+            .join("silicon-box")
             .join("vms");
     }
     #[cfg(target_os = "windows")]
     if let Some(appdata) = std::env::var_os("APPDATA") {
-        return PathBuf::from(appdata).join("silicone-box").join("vms");
+        return PathBuf::from(appdata).join("silicon-box").join("vms");
     }
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
@@ -3322,7 +3740,7 @@ pub fn default_vm_dir() -> PathBuf {
             std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("share"))
         })
         .unwrap_or_else(|| PathBuf::from("."));
-    base.join("silicone-box").join("vms")
+    base.join("silicon-box").join("vms")
 }
 
 fn cwd() -> PathBuf {
@@ -3352,6 +3770,43 @@ fn absolute_path(raw: &str, base: &Path) -> Option<PathBuf> {
         base.join(expanded)
     };
     Some(path.canonicalize().unwrap_or(path))
+}
+
+/// NICKNAME.log, or NICKNAME-1.log, NICKNAME-2.log, ... when the name is taken.
+fn unique_log_path(dir: &Path, base: &str) -> PathBuf {
+    let first = dir.join(format!("{base}.log"));
+    if !first.exists() {
+        return first;
+    }
+    let mut n = 1;
+    loop {
+        let candidate = dir.join(format!("{base}-{n}.log"));
+        if !candidate.exists() {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Keep a name boring enough for a file name and the generated shell
+/// scripts: letters, digits, '.', '_' and '-'.
+fn sanitize_stem(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches(|c| c == '-' || c == '.').to_string();
+    if cleaned.is_empty() {
+        "vm".to_string()
+    } else {
+        cleaned
+    }
 }
 
 /// Directories/files under the typed prefix, like nvim's wildmenu.
@@ -3385,7 +3840,11 @@ fn host_completions(input: &str, base: &Path) -> Vec<String> {
             .unwrap_or_default();
         (dir, prefix)
     };
-    let dir = if dir.is_absolute() { dir } else { base.join(dir) };
+    let dir = if dir.is_absolute() {
+        dir
+    } else {
+        base.join(dir)
+    };
 
     let Ok(entries) = fs::read_dir(&dir) else {
         return Vec::new();
@@ -3542,10 +4001,8 @@ mod tests {
     }
 
     fn temp_registry(name: &str) -> (registry::Registry, PathBuf) {
-        let path = std::env::temp_dir().join(format!(
-            "silicon-box-{name}-{}.db",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("silicon-box-{name}-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         (registry::Registry::open_at(&path).unwrap(), path)
     }
@@ -3587,8 +4044,12 @@ mod tests {
         let (registry, path) = temp_registry("prefill");
         registry.set_setting("default_disk", "20").unwrap();
         let id = registry.add_profile("Rust").unwrap();
-        registry.set_profile_setting(id, "default_disk", "30").unwrap();
-        registry.set_profile_setting(id, "default_ram", "8").unwrap();
+        registry
+            .set_profile_setting(id, "default_disk", "30")
+            .unwrap();
+        registry
+            .set_profile_setting(id, "default_ram", "8")
+            .unwrap();
         registry
             .set_profile_setting(id, "default_packages", "rustup")
             .unwrap();
@@ -3648,23 +4109,62 @@ mod tests {
 
     #[test]
     fn maps_installer_output_to_stages() {
-        assert_eq!(stage_for_line(Job::Install, ">> creating vm.qcow2 (10G)"), Some(0));
-        assert_eq!(stage_for_line(Job::Install, ">> extracting kernel and initrd"), Some(1));
-        assert_eq!(stage_for_line(Job::Install, ">> booting the installer VM"), Some(2));
-        assert_eq!(stage_for_line(Job::Install, "### [guest] partitioning"), Some(3));
-        assert_eq!(stage_for_line(Job::Install, "### [guest] pacstrap"), Some(4));
-        assert_eq!(stage_for_line(Job::Install, "### [guest] target setup"), Some(5));
-        assert_eq!(stage_for_line(Job::Install, "### [target] opencode"), Some(6));
-        assert_eq!(stage_for_line(Job::Install, "### [target] rust toolchain"), None);
+        assert_eq!(
+            stage_for_line(Job::Install, ">> creating vm.qcow2 (10G)"),
+            Some(0)
+        );
+        assert_eq!(
+            stage_for_line(Job::Install, ">> extracting kernel and initrd"),
+            Some(1)
+        );
+        assert_eq!(
+            stage_for_line(Job::Install, ">> booting the installer VM"),
+            Some(2)
+        );
+        assert_eq!(
+            stage_for_line(Job::Install, "### [guest] partitioning"),
+            Some(3)
+        );
+        assert_eq!(
+            stage_for_line(Job::Install, "### [guest] pacstrap"),
+            Some(4)
+        );
+        assert_eq!(
+            stage_for_line(Job::Install, "### [guest] target setup"),
+            Some(5)
+        );
+        assert_eq!(
+            stage_for_line(Job::Install, "### [target] opencode"),
+            Some(6)
+        );
+        assert_eq!(
+            stage_for_line(Job::Install, "### [target] rust toolchain"),
+            None
+        );
         assert_eq!(stage_for_line(Job::Install, ">> install finished"), None);
 
-        assert_eq!(stage_for_line(Job::Expand, ">> growing vm.qcow2 to 20G"), Some(0));
-        assert_eq!(stage_for_line(Job::Expand, "### [guest] filesystem"), Some(4));
+        assert_eq!(
+            stage_for_line(Job::Expand, ">> growing vm.qcow2 to 20G"),
+            Some(0)
+        );
+        assert_eq!(
+            stage_for_line(Job::Expand, "### [guest] filesystem"),
+            Some(4)
+        );
         assert_eq!(stage_for_line(Job::Expand, "### EXPAND_OK"), None);
 
-        assert_eq!(stage_for_line(Job::EditNet, ">> extracting kernel and initrd"), Some(0));
-        assert_eq!(stage_for_line(Job::EditNet, ">> booting the appliance VM"), Some(1));
-        assert_eq!(stage_for_line(Job::EditNet, "### [guest] firewall"), Some(2));
+        assert_eq!(
+            stage_for_line(Job::EditNet, ">> extracting kernel and initrd"),
+            Some(0)
+        );
+        assert_eq!(
+            stage_for_line(Job::EditNet, ">> booting the appliance VM"),
+            Some(1)
+        );
+        assert_eq!(
+            stage_for_line(Job::EditNet, "### [guest] firewall"),
+            Some(2)
+        );
         assert_eq!(stage_for_line(Job::EditNet, "### EDIT_NET_OK"), None);
 
         assert_eq!(
@@ -3733,10 +4233,7 @@ mod tests {
 
         // pasting more keeps the entries separated
         app.handle_paste("/home/c.png");
-        assert_eq!(
-            app.inject_input,
-            "/home/a.png, /home/b.png, /home/c.png, "
-        );
+        assert_eq!(app.inject_input, "/home/a.png, /home/b.png, /home/c.png, ");
 
         // a paste of junk changes nothing
         let before = app.inject_input.clone();
@@ -3760,7 +4257,8 @@ mod tests {
 
     #[test]
     fn inject_completion_targets_the_last_segment() {
-        let dir = std::env::temp_dir().join(format!("silicon-box-inject-comp-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("silicon-box-inject-comp-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("usr")).unwrap();
         fs::write(dir.join("usr-file"), "").unwrap();
@@ -3792,10 +4290,7 @@ mod tests {
             .unwrap();
         app.completion_index = index;
         app.accept_completion();
-        assert_eq!(
-            app.inject_input,
-            format!("{}/usr-file, ", dir.display())
-        );
+        assert_eq!(app.inject_input, format!("{}/usr-file, ", dir.display()));
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -3957,7 +4452,8 @@ mod tests {
 
     #[test]
     fn iso_removal_prompt_answers() {
-        let dir = std::env::temp_dir().join(format!("silicon-box-iso-prompt-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("silicon-box-iso-prompt-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let old = dir.join("archlinux-x86_64.iso.old-2026.12.22");
@@ -3972,7 +4468,11 @@ mod tests {
         app.handle_key(key(KeyCode::Char('n')));
         assert!(old.exists());
         assert!(app.iso_removal_prompt.is_none());
-        assert!(app.notice.as_ref().unwrap().contains("will not be used again"));
+        assert!(app
+            .notice
+            .as_ref()
+            .unwrap()
+            .contains("will not be used again"));
 
         // y deletes it
         let old2 = dir.join("archlinux-x86_64.iso.old-2026.12.23");
@@ -3983,5 +4483,281 @@ mod tests {
         assert!(app.iso_removal_prompt.is_none());
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn import_starts_in_the_vm_folder() {
+        let dir = std::env::temp_dir().join(format!("silicon-box-import-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("vm.qcow2"), "disk").unwrap();
+
+        let mut app = App::with_registry(vec![], None);
+        app.vm_dir = dir.clone();
+        app.vms.clear();
+        app.list_index = 0;
+        app.open_selected_vm();
+
+        assert_eq!(app.step, Step::ImportPath);
+        assert_eq!(app.import_input, format!("{}/", dir.display()));
+        assert!(app.completions.iter().any(|c| c.ends_with("vm.qcow2")));
+
+        // a relative name resolves inside the VM folder, not the cwd
+        app.import_input = "vm.qcow2".into();
+        app.import_vm();
+        let err = app.error.unwrap();
+        assert!(err.contains(&dir.display().to_string()));
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn failed_install(dir: &Path, existed: bool, log: &[&str]) -> App {
+        let mut app = App::with_registry(vec![], None);
+        app.vm_dir = dir.to_path_buf();
+        app.nickname_input = "demo".into();
+        app.install_disk_existed = existed;
+        let folder = dir.join("demo");
+        let _ = fs::create_dir_all(&folder);
+        app.generated = Some(vec![folder.join("run-vm.sh")]);
+        let (tx, rx) = mpsc::channel();
+        tx.send(InstallMsg::Done(Err("boom".into()))).unwrap();
+        app.install = Some(InstallState {
+            job: Job::Install,
+            current: 0,
+            log: log.iter().map(|line| line.to_string()).collect(),
+            rx,
+            result: None,
+        });
+        app.poll_install();
+        app
+    }
+
+    #[test]
+    fn failed_install_removes_the_new_disk_and_writes_the_log() {
+        let dir = std::env::temp_dir().join(format!("silicon-box-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let folder = dir.join("demo");
+        fs::create_dir_all(&folder).unwrap();
+        let disk = folder.join("demo.qcow2");
+        fs::write(&disk, "partial").unwrap();
+        fs::write(folder.join("run-vm.sh"), "script").unwrap();
+
+        let mut app = failed_install(&dir, false, &[">> creating demo.qcow2", "error: boom"]);
+
+        assert!(!disk.exists());
+        assert!(app.install_disk_removed);
+        let log = fs::read_to_string(folder.join("demo.log")).unwrap();
+        assert!(log.contains(">> creating demo.qcow2"));
+        assert!(log.contains("error: boom"));
+        assert!(app.confirm_delete_scripts);
+
+        // the same nickname failing again gets the next number
+        fs::write(&disk, "partial").unwrap();
+        let _ = failed_install(&dir, false, &["second failure"]);
+        assert!(folder.join("demo-1.log").is_file());
+
+        // answering the prompt deletes the generated scripts
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(!folder.join("run-vm.sh").exists());
+        assert!(!app.confirm_delete_scripts);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn failed_install_keeps_an_older_disk() {
+        let dir = std::env::temp_dir().join(format!("silicon-box-keep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let folder = dir.join("demo");
+        fs::create_dir_all(&folder).unwrap();
+        let disk = folder.join("demo.qcow2");
+        fs::write(&disk, "old image").unwrap();
+
+        let app = failed_install(&dir, true, &["already exists"]);
+
+        assert!(disk.exists());
+        assert!(!app.install_disk_removed);
+        assert!(folder.join("demo.log").is_file());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn log_name_is_cleaned_up() {
+        let mut app = App::with_registry(vec![], None);
+        app.nickname_input = " my/vm ".into();
+        assert_eq!(app.vm_file_stem(), "my-vm");
+        app.nickname_input = "...".into();
+        assert_eq!(app.vm_file_stem(), "vm");
+        app.nickname_input.clear();
+        app.script_name = "run-10GB-A.sh".into();
+        assert_eq!(app.vm_file_stem(), "run-10GB-A");
+    }
+
+    #[test]
+    fn wizard_disk_uses_the_nickname() {
+        let mut app = App::with_registry(vec![], None);
+        app.nickname_input = "My VM".into();
+        assert_eq!(app.wizard_disk_name(), "My-VM.qcow2");
+        assert_eq!(app.wizard_vm_dir(), app.vm_dir.join("My-VM"));
+        assert_eq!(
+            app.wizard_disk_path(),
+            app.vm_dir.join("My-VM").join("My-VM.qcow2")
+        );
+    }
+
+    #[test]
+    fn a_file_blocks_the_vm_folder() {
+        let dir = std::env::temp_dir().join(format!("silicon-box-block-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut app = App::with_registry(vec![], None);
+        app.vm_dir = dir.clone();
+        app.nickname_input = "drobo".into();
+        // an old launch script already uses the nickname as its file name
+        fs::write(dir.join("drobo"), "#!/bin/bash").unwrap();
+
+        assert!(!app.prepare_vm_dir());
+        let err = app.error.clone().unwrap();
+        assert!(err.contains("is a file, not a folder"));
+        assert!(err.contains("drobo v1"));
+
+        // the suggestion skips names that are taken too
+        fs::create_dir_all(dir.join("drobo-v1")).unwrap();
+        fs::write(dir.join("drobo-v1").join("drobo-v1.qcow2"), "").unwrap();
+        assert_eq!(app.versioned_nickname(), "drobo v2");
+
+        // once the file is gone the folder is created
+        fs::remove_file(dir.join("drobo")).unwrap();
+        assert!(app.prepare_vm_dir());
+        assert!(dir.join("drobo").is_dir());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn versioned_nickname_skips_taken_disks() {
+        let dir = std::env::temp_dir().join(format!("silicon-box-version-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut app = App::with_registry(vec![], None);
+        app.vm_dir = dir.clone();
+        app.nickname_input = "foo".into();
+
+        assert_eq!(app.versioned_nickname(), "foo v1");
+        fs::create_dir_all(dir.join("foo-v1")).unwrap();
+        fs::write(dir.join("foo-v1").join("foo-v1.qcow2"), "").unwrap();
+        assert_eq!(app.versioned_nickname(), "foo v2");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn custom_tools_can_be_added() {
+        let mut app = App::with_registry(vec![], None);
+        app.step = Step::ToolAdd;
+
+        app.tool_add_input = "bad;name".into();
+        app.add_custom_tool();
+        assert!(app.tools.is_empty());
+        assert_eq!(app.step, Step::ToolAdd);
+        assert!(app.error.is_some());
+
+        app.tool_add_input = "my-agent".into();
+        app.add_custom_tool();
+        assert_eq!(app.tools.len(), 1);
+        assert_eq!(app.tools[0].package, "my-agent");
+        assert_eq!(app.step, Step::ToolSelect);
+        assert_eq!(app.tool_index, 0);
+
+        // duplicates are refused
+        app.step = Step::ToolAdd;
+        app.tool_add_input = "my-agent".into();
+        app.add_custom_tool();
+        assert_eq!(app.tools.len(), 1);
+    }
+
+    #[test]
+    fn tool_check_fills_the_list_when_done() {
+        let mut app = App::with_registry(vec![], None);
+        let (tx, rx) = mpsc::channel();
+        app.tools_rx = Some(rx);
+        app.tools_loading = true;
+
+        // nothing yet: the list stays as it is
+        app.poll_tools();
+        assert!(app.tools_loading);
+
+        tx.send(vec![ToolOption {
+            label: "opencode",
+            package: "opencode".into(),
+            source: packages::Source::Official,
+            available: true,
+        }])
+        .unwrap();
+        app.poll_tools();
+        assert!(!app.tools_loading);
+        assert!(app.tools_checked);
+        assert_eq!(app.tools.len(), 1);
+        assert_eq!(app.tools[0].label, "opencode");
+    }
+
+    #[test]
+    fn deleting_a_vm_removes_only_what_was_chosen() {
+        let (registry, db) = temp_registry("delete");
+        let dir = std::env::temp_dir().join(format!("silicon-box-delete-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let folder = dir.join("demo");
+        fs::create_dir_all(&folder).unwrap();
+        let disk = folder.join("demo.qcow2");
+        fs::write(&disk, "disk").unwrap();
+        fs::write(folder.join("install-vm.sh"), "script").unwrap();
+        fs::write(folder.join("demo.log"), "log").unwrap();
+
+        let mut app = App::with_registry(vec![], Some(registry));
+        app.vm_dir = dir.clone();
+        app.registry
+            .as_ref()
+            .unwrap()
+            .add_vm("demo", &disk)
+            .unwrap();
+        app.refresh_vms();
+        app.selected_vm = Some(app.vms[0].id);
+        app.found_vm = Some((disk.clone(), 10 << 30));
+
+        // n cancels
+        app.delete_files = true;
+        app.step = Step::ConfirmDelete;
+        app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(app.step, Step::DeleteVm);
+        assert!(disk.exists());
+
+        // list-only removal keeps the files
+        app.delete_files = false;
+        app.step = Step::ConfirmDelete;
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(app.step, Step::List);
+        assert!(disk.exists());
+        assert!(app.registry.as_ref().unwrap().vms().unwrap().is_empty());
+
+        // files removal takes the whole per-VM folder
+        app.registry
+            .as_ref()
+            .unwrap()
+            .add_vm("demo", &disk)
+            .unwrap();
+        app.refresh_vms();
+        app.selected_vm = Some(app.vms[0].id);
+        app.found_vm = Some((disk.clone(), 10 << 30));
+        app.delete_files = true;
+        app.step = Step::ConfirmDelete;
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(!folder.exists());
+        assert!(app.registry.as_ref().unwrap().vms().unwrap().is_empty());
+
+        fs::remove_dir_all(&dir).unwrap();
+        let _ = fs::remove_file(&db);
     }
 }

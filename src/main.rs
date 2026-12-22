@@ -3,11 +3,11 @@ use std::{io, time::Duration};
 use ratatui::{
     backend::CrosstermBackend,
     crossterm::{
+        cursor::MoveTo,
         event::{
             self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste,
             EnableMouseCapture, Event, KeyEventKind, MouseButton, MouseEventKind,
         },
-        cursor::MoveTo,
         execute,
         style::Print,
         terminal::{
@@ -32,7 +32,12 @@ mod usb;
 fn main() -> io::Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste)?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
 
     let mut app = app::App::new(usb::scan());
@@ -68,6 +73,7 @@ fn run<B: ratatui::backend::Backend>(
     loop {
         terminal.draw(|frame| ui::draw(frame, app))?;
         app.poll_install();
+        app.poll_tools();
 
         if let Some(script) = app.pending_run.take() {
             // suspend the TUI and let the VM own the terminal

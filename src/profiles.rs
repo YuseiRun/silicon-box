@@ -55,8 +55,20 @@ impl Preset {
 /// flavour. Disk is GiB (the ~4 GiB base VM included), RAM is GiB.
 pub const PRESETS: &[Preset] = &[
     Preset::new("Python", Variant::Min, "10", "2", "python python-pip"),
-    Preset::new("Python", Variant::Recommended, "20", "4", "python python-pip"),
-    Preset::new("JavaScript/TypeScript", Variant::Min, "15", "4", "nodejs npm"),
+    Preset::new(
+        "Python",
+        Variant::Recommended,
+        "20",
+        "4",
+        "python python-pip",
+    ),
+    Preset::new(
+        "JavaScript/TypeScript",
+        Variant::Min,
+        "15",
+        "4",
+        "nodejs npm",
+    ),
     Preset::new(
         "JavaScript/TypeScript",
         Variant::Recommended,
@@ -126,7 +138,10 @@ fn split_version(name: &str) -> (&str, u32) {
 
 /// Next free versioned name for a colliding profile name:
 /// `rust` -> `rust v2`, and `rust v3` when `rust v2` already exists.
-pub fn next_version_name<'a>(existing: impl IntoIterator<Item = &'a str>, requested: &str) -> String {
+pub fn next_version_name<'a>(
+    existing: impl IntoIterator<Item = &'a str>,
+    requested: &str,
+) -> String {
     let requested = requested.trim();
     let (stem, _) = split_version(requested);
     let mut highest = 1;

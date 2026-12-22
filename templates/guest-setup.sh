@@ -14,8 +14,27 @@ mkfs.ext4 -F "${DISK}1"
 mount "${DISK}1" "$MNT"
 
 echo '### [guest] pacstrap'
-pacstrap "$MNT" base linux grub nftables sudo curl ca-certificates git \
-    unzip tar gzip which less@EDITOR_PACKAGE@ base-devel@EXTRA_PACKAGES@
+# the mirror can drop mid-download: retry, refreshing the db and adding a
+# known-good mirror in front of the ISO's list after the first failure
+MIRRORLIST=/etc/pacman.d/mirrorlist
+cp "$MIRRORLIST" "$MIRRORLIST.orig"
+attempt=1
+until pacstrap "$MNT" base linux grub nftables sudo curl ca-certificates git \
+    unzip tar gzip which less@EDITOR_PACKAGE@ base-devel@EXTRA_PACKAGES@; do
+    if [ "$attempt" -ge 3 ]; then
+        echo '!! pacstrap failed after 3 attempts'
+        exit 1
+    fi
+    attempt=$((attempt + 1))
+    echo "### [guest] pacstrap failed, retrying (attempt $attempt)"
+    {
+        echo 'Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch'
+        cat "$MIRRORLIST.orig"
+    } > "$MIRRORLIST"
+    rm -f /var/cache/pacman/pkg/*.part
+    pacman -Syy --noconfirm || true
+    sleep 5
+done
 
 echo '### [guest] fstab'
 genfstab -U "$MNT" >> "$MNT/etc/fstab"

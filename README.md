@@ -187,4 +187,4 @@ keep macOS/Windows jobs commented out until runners for them are registered.
 
 ## Support
 
-I'd really appreciate just a star on the repo, but if you want to contribute monetarily to the project, you can buy me a coffee: https://buymeacoffee.com/YuseiRun
+I'd really appreciate just a star on the repo, but if you want to contribute monetarily to the project, you can buy me a coffee: [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-yellow?logo=buymeacoffee)](https://buymeacoffee.com/YuseiRun)

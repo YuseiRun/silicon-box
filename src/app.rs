@@ -251,6 +251,7 @@ impl App {
             .unwrap_or(false);
         let system_ram_gib = host::total_ram_gib();
         let free_disk_gib = host::free_disk_gib(&vm_dir);
+        let extract_dest = get("default_extract_dest").unwrap_or_else(default_extract_dest);
         let iso_dir = registry
             .as_ref()
             .and_then(|registry| registry.iso_dir())
@@ -280,7 +281,7 @@ impl App {
             iso_removal_prompt: None,
             pending_iso_old: None,
             extract_path: "/home".to_string(),
-            extract_dest: "extracted".to_string(),
+            extract_dest: extract_dest.clone(),
             extract_command: DEFAULT_EXTRACT_COMMAND.to_string(),
             extract_command_input: String::new(),
             inject_input: String::new(),
@@ -589,6 +590,15 @@ pub fn default_vm_dir() -> PathBuf {
         })
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("silicon-box").join("vms")
+}
+
+/// Where extracted files go by default: the user's home folder.
+pub fn default_extract_dest() -> String {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|home| PathBuf::from(home).display().to_string())
+        .filter(|home| !home.is_empty())
+        .unwrap_or_else(|| "extracted".to_string())
 }
 
 fn cwd() -> PathBuf {
@@ -1892,6 +1902,9 @@ mod core_tests {
         registry.set_setting("default_user", "me").unwrap();
         registry.set_setting("default_password", "pw").unwrap();
         registry.set_setting("default_packages", "git").unwrap();
+        registry
+            .set_setting("default_extract_dest", "/tmp/extracted-here")
+            .unwrap();
         registry.set_setting("stats_mode", "recommended").unwrap();
         registry.set_setting("cache_cleanup_skip", "1").unwrap();
         let profile = registry.add_profile("Rust").unwrap();
@@ -1917,6 +1930,7 @@ mod core_tests {
         assert_eq!(app.password.value, "pw");
         assert_eq!(app.root_password.value, "pw");
         assert_eq!(app.packages_input, "git");
+        assert_eq!(app.extract_dest, "/tmp/extracted-here");
         assert_eq!(app.stats_mode, profiles::Variant::Recommended);
         assert!(app.cache_prompt_skip);
         assert_eq!(app.last_profile, Some(profile));
@@ -1935,6 +1949,7 @@ mod core_tests {
         assert_eq!(app.username.value, INITIAL_USER);
         assert!(app.last_profile.is_none());
         assert_eq!(app.iso_dir, generate::default_iso_dir());
+        assert_eq!(app.extract_dest, default_extract_dest());
         assert_eq!(app.stats_mode, profiles::Variant::Min);
         assert!(!app.cache_prompt_skip);
     }
@@ -2035,6 +2050,18 @@ mod core_tests {
         assert_eq!(app.selected_usb_count(), 1);
         app.net_index = 0;
         assert_eq!(app.net_mode(), NetMode::InternetAndLan);
+    }
+
+    #[test]
+    fn extract_destination_defaults_to_home() {
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+        match home {
+            Some(home) => assert_eq!(
+                default_extract_dest(),
+                PathBuf::from(home).display().to_string()
+            ),
+            None => assert_eq!(default_extract_dest(), "extracted"),
+        }
     }
 
     #[test]

@@ -11,7 +11,8 @@ use ratatui::{
 use crate::{
     app::{
         ACCOUNT_FIELDS, App, DEFAULT_EXTRACT_COMMAND, DEFAULT_KEYS, DiskVerdict, Editor,
-        INITIAL_DISK, INITIAL_RAM, Job, NetMode, Step, SudoMode, UsbRuleAction, default_vm_dir,
+        INITIAL_DISK, INITIAL_RAM, Job, NetMode, Step, SudoMode, UsbRuleAction,
+        default_extract_dest, default_vm_dir,
     },
     generate,
     input::{Mode, TextInput},
@@ -813,6 +814,8 @@ fn draw_defaults(frame: &mut Frame, app: &App, area: Rect) {
                 DEFAULT_EXTRACT_COMMAND.to_string()
             } else if index == 8 && value.is_empty() {
                 generate::default_iso_dir().display().to_string()
+            } else if index == 9 && value.is_empty() {
+                default_extract_dest()
             } else if value.is_empty() {
                 "(not set)".to_string()
             } else {

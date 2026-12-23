@@ -195,7 +195,7 @@ pub struct InjectItem {
 pub const ACCOUNT_FIELDS: [&str; 4] = ["Username", "Password", "Root password", "Auto login"];
 
 /// Keys and labels of the defaults stored in the registry settings table.
-pub const DEFAULT_KEYS: [(&str, &str); 9] = [
+pub const DEFAULT_KEYS: [(&str, &str); 10] = [
     ("default_disk", "Disk size (GiB)"),
     ("default_ram", "RAM (GiB)"),
     ("default_tool", "AI tool package"),
@@ -205,6 +205,7 @@ pub const DEFAULT_KEYS: [(&str, &str); 9] = [
     ("vm_dir", "VM folder"),
     ("extract_cmd_global", "Extract command"),
     ("iso_dir", "ISO folder"),
+    ("default_extract_dest", "Extract destination"),
 ];
 
 /// Initial values used when nothing is stored in the registry.

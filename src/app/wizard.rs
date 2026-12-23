@@ -163,6 +163,10 @@ impl App {
             .profile_value("extract_cmd_global")
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| DEFAULT_EXTRACT_COMMAND.to_string());
+        self.extract_dest = self
+            .profile_value("default_extract_dest")
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(default_extract_dest);
         self.cap_disk_to_free_space();
     }
 
@@ -1124,6 +1128,30 @@ mod tests {
         let half = app.half_ram().unwrap();
         let (_, ram) = app.wizard_stats();
         assert!(ram.parse::<u64>().unwrap() <= half);
+    }
+
+    #[test]
+    fn choosing_a_profile_fills_the_extract_destination() {
+        let mut temp = wizard_app("wizard-extract-dest");
+        let app = &mut temp.app;
+        let registry = app.registry.as_ref().unwrap();
+        let id = registry.add_profile("Rust").unwrap();
+        registry
+            .set_profile_setting(id, "default_extract_dest", "/tmp/from-profile")
+            .unwrap();
+        app.profiles = registry.profiles().unwrap();
+        app.wizard_profile = Some(id);
+        app.apply_profile_to_wizard();
+        assert_eq!(app.extract_dest, "/tmp/from-profile");
+
+        // a cleared profile falls back to the home folder
+        app.registry
+            .as_ref()
+            .unwrap()
+            .clear_profile_settings(id)
+            .unwrap();
+        app.apply_profile_to_wizard();
+        assert_eq!(app.extract_dest, default_extract_dest());
     }
 
     #[test]

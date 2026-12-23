@@ -356,6 +356,7 @@ impl App {
                             self.move_iso_between(&old, &new);
                         }
                         7 => self.extract_command = self.default_edit_input.clone(),
+                        9 => self.extract_dest = self.default_edit_input.clone(),
                         8 => {
                             let old = self.iso_dir.clone();
                             let new = if input.is_empty() {
@@ -820,6 +821,7 @@ mod tests {
             (4, app.password.value.clone()),
             (5, app.packages_input.clone()),
             (7, app.extract_command.clone()),
+            (9, app.extract_dest.clone()),
         ];
         for (index, before) in cases {
             app.defaults_index = index;

@@ -106,6 +106,8 @@ pub struct Options {
     pub git: bool,
     /// the host's global git config, copied into the VM user's home
     pub git_config: Option<String>,
+    /// clean the unused yay/pacman cache at the end of the install
+    pub clean_cache: bool,
 }
 
 pub fn generate(options: &Options, usbs: &[&UsbDevice], out: &Path) -> io::Result<Vec<PathBuf>> {
@@ -180,7 +182,8 @@ sudo -u {user} -H /home/{user}/.opencode/bin/opencode --version
             "@PACKAGE_SETUP@",
             &package_setup(&packages_to_install, &options.username),
         )
-        .replace("@GIT_SETUP@", &git_setup(options));
+        .replace("@GIT_SETUP@", &git_setup(options))
+        .replace("@CACHE_CLEANUP@", &cache_cleanup(options));
 
     let resolv_fix = if options.net.needs_network() {
         "rm -f \"$MNT/etc/resolv.conf\"\nln -s /run/systemd/resolve/stub-resolv.conf \"$MNT/etc/resolv.conf\"\n"
@@ -1072,6 +1075,24 @@ fn heredoc_delimiter(text: &str) -> String {
     delimiter
 }
 
+/// Free the space used by cached packages (and the yay build dir) once
+/// everything is installed. Failures only warn.
+fn cache_cleanup(options: &Options) -> String {
+    if !options.clean_cache {
+        return String::new();
+    }
+    format!(
+        r#"echo '### [target] cleaning the package cache'
+if command -v yay >/dev/null; then
+    sudo -u {user} -H yay -Sc --noconfirm || true
+fi
+pacman -Sc --noconfirm || true
+rm -rf /tmp/yay
+"#,
+        user = options.username
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1098,6 +1119,7 @@ mod tests {
             iso_dir: default_iso_dir(),
             git: false,
             git_config: None,
+            clean_cache: false,
         }
     }
 
@@ -1768,6 +1790,32 @@ mod tests {
         let install = fs::read_to_string(dir.join("install-vm.sh")).unwrap();
         assert!(!install.contains("### [target] git'"));
         assert!(!install.contains("gitconfig"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_package_cache_is_cleaned_only_when_asked() {
+        let dir = out_dir("cache-clean");
+        let mut opts = options(NetMode::InternetOnly);
+        opts.clean_cache = true;
+        generate(&opts, &[], &dir).unwrap();
+        let install = fs::read_to_string(dir.join("install-vm.sh")).unwrap();
+        assert!(install.contains("### [target] cleaning the package cache'"));
+        assert!(install.contains("yay -Sc --noconfirm"));
+        assert!(install.contains("pacman -Sc --noconfirm"));
+        assert!(install.contains("rm -rf /tmp/yay"));
+        let out = std::process::Command::new("bash")
+            .arg("-n")
+            .arg(dir.join("install-vm.sh"))
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        fs::remove_dir_all(&dir).unwrap();
+
+        let dir = out_dir("cache-keep");
+        generate(&options(NetMode::InternetOnly), &[], &dir).unwrap();
+        let install = fs::read_to_string(dir.join("install-vm.sh")).unwrap();
+        assert!(!install.contains("### [target] cleaning the package cache'"));
         fs::remove_dir_all(&dir).unwrap();
     }
 

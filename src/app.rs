@@ -53,6 +53,7 @@ pub enum Step {
     ToolSelect,
     ToolAdd,
     Packages,
+    CacheAsk,
     FileName,
     Nickname,
     Confirm,
@@ -223,7 +224,7 @@ pub const INITIAL_USER: &str = "sibox";
 pub const INITIAL_PASSWORD: &str = "";
 
 /// Entries in the Settings menu (see `draw_settings`).
-pub const SETTINGS_ITEMS: usize = 7;
+pub const SETTINGS_ITEMS: usize = 8;
 
 /// Built-in extract command; `$SRC`, `$OUT`, `$IMAGE_NAME` and
 /// `$EXTRACT_PATH` are exported in the appliance.
@@ -662,6 +663,10 @@ pub struct App {
     pub account_field: usize,
     pub packages_input: String,
     pub packages: Vec<packages::PackageCheck>,
+    /// clean the unused yay/pacman cache after installing
+    pub clean_cache: bool,
+    /// the cache question was answered "don't ask again"
+    pub cache_prompt_skip: bool,
     pub tools: Vec<ToolOption>,
     pub tool_index: usize,
     /// background pacman/AUR check for the tool list
@@ -745,6 +750,9 @@ impl App {
                 _ => profiles::Variant::Min,
             })
             .unwrap_or(profiles::Variant::Min);
+        let cache_prompt_skip = get("cache_cleanup_skip")
+            .map(|value| value == "1")
+            .unwrap_or(false);
         let system_ram_gib = host::total_ram_gib();
         let iso_dir = registry
             .as_ref()
@@ -837,6 +845,8 @@ impl App {
             account_field: 0,
             packages_input,
             packages: Vec::new(),
+            clean_cache: true,
+            cache_prompt_skip,
             tools: Vec::new(),
             tool_index: 0,
             tools_loading: false,
@@ -1230,6 +1240,7 @@ impl App {
             iso_dir: self.iso_dir.clone(),
             git: self.git,
             git_config: self.git_config.clone(),
+            clean_cache: self.clean_cache,
         };
         let selected = self.selected_usbs();
         generate::generate(&options, &selected, out)
@@ -2081,6 +2092,17 @@ impl App {
         }
     }
 
+    fn toggle_cache_prompt(&mut self) {
+        self.cache_prompt_skip = !self.cache_prompt_skip;
+        if let Some(registry) = &self.registry {
+            if self.cache_prompt_skip {
+                let _ = registry.set_setting("cache_cleanup_skip", "1");
+            } else {
+                let _ = registry.remove_setting("cache_cleanup_skip");
+            }
+        }
+    }
+
     fn toggle_vim_mode(&mut self) {
         self.vim_mode = !self.vim_mode;
         if let Some(registry) = &self.registry {
@@ -2592,18 +2614,19 @@ impl App {
                             self.step = Step::Profiles;
                         }
                         1 => self.toggle_stats_mode(),
-                        2 => {
+                        2 => self.toggle_cache_prompt(),
+                        3 => {
                             self.refresh_updates();
                             self.error = None;
                             self.notice = None;
                             self.step = Step::Updates;
                         }
-                        3 => {
+                        4 => {
                             self.theme_saved = self.theme_index;
                             self.step = Step::Themes;
                         }
-                        4 => self.toggle_vim_mode(),
-                        5 => self.toggle_banner(),
+                        5 => self.toggle_vim_mode(),
+                        6 => self.toggle_banner(),
                         _ => self.step = Step::Start,
                     }
                 }
@@ -3682,11 +3705,42 @@ impl App {
                             source: packages::Source::Unknown,
                         })
                         .collect();
-                    self.enter_filename_step();
+                    self.clean_cache = true;
+                    if self.cache_prompt_skip {
+                        self.enter_filename_step();
+                    } else {
+                        self.error = None;
+                        self.step = Step::CacheAsk;
+                    }
                 }
                 KeyCode::Esc | KeyCode::Char('h') => {
                     self.step = Step::ToolSelect;
                 }
+                _ => {}
+            },
+
+            Step::CacheAsk => match code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.clean_cache = true;
+                    self.error = None;
+                    self.enter_filename_step();
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.clean_cache = false;
+                    self.error = None;
+                    self.enter_filename_step();
+                }
+                KeyCode::Char('d') | KeyCode::Char('D') => {
+                    // clean like the recommended answer and stop asking
+                    self.clean_cache = true;
+                    self.cache_prompt_skip = true;
+                    if let Some(registry) = &self.registry {
+                        let _ = registry.set_setting("cache_cleanup_skip", "1");
+                    }
+                    self.error = None;
+                    self.enter_filename_step();
+                }
+                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::Packages,
                 _ => {}
             },
 
@@ -4812,6 +4866,60 @@ mod tests {
         drop(app);
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_cache_prompt_defaults_to_yes_and_can_be_skipped() {
+        let (registry, path) = temp_registry("cache-prompt");
+        let mut app = App::with_registry(vec![], Some(registry));
+
+        // yes cleans, no keeps
+        app.step = Step::CacheAsk;
+        app.handle_key(key(KeyCode::Char('n')));
+        assert!(!app.clean_cache);
+        app.step = Step::CacheAsk;
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(app.clean_cache);
+
+        // d remembers to clean and stops asking
+        app.step = Step::CacheAsk;
+        app.handle_key(key(KeyCode::Char('d')));
+        assert!(app.clean_cache);
+        assert!(app.cache_prompt_skip);
+        drop(app);
+
+        let registry = registry::Registry::open_at(&path).unwrap();
+        assert_eq!(registry.setting("cache_cleanup_skip"), Some("1".into()));
+        let mut app = App::with_registry(vec![], Some(registry));
+        assert!(app.cache_prompt_skip);
+
+        // the Settings entry clears it
+        app.toggle_cache_prompt();
+        assert!(!app.cache_prompt_skip);
+        drop(app);
+
+        let registry = registry::Registry::open_at(&path).unwrap();
+        assert_eq!(registry.setting("cache_cleanup_skip"), None);
+        drop(registry);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn packages_go_to_the_cache_prompt_unless_skipped() {
+        let (registry, path) = temp_registry("cache-skip");
+        let mut app = App::with_registry(vec![], Some(registry));
+
+        app.step = Step::Packages;
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.step, Step::CacheAsk);
+
+        app.cache_prompt_skip = true;
+        app.step = Step::Packages;
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.step, Step::FileName);
+        assert!(app.clean_cache);
+        drop(app);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

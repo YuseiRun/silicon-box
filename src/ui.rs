@@ -116,6 +116,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 Step::ToolSelect => draw_tool_select(frame, app, cols[0]),
                 Step::ToolAdd => draw_tool_add(frame, app, cols[0]),
                 Step::Packages => draw_packages(frame, app, cols[0]),
+                Step::CacheAsk => draw_cache_ask(frame, app, cols[0]),
                 Step::FileName => draw_filename(frame, app, cols[0]),
                 Step::Nickname => draw_nickname(frame, app, cols[0]),
                 Step::EditNickname => draw_edit_nickname(frame, app, cols[0]),
@@ -389,6 +390,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         Step::UsbSelect => "j/k: move   Space: toggle   Enter: done   h/Esc: back",
         Step::Account => "Tab/j/k: field   i/Enter: edit   Space: reveal   Esc: normal/back",
         Step::Packages => "type packages   Enter: check / continue   h/Esc: back",
+        Step::CacheAsk => "y/n: answer   d: don't ask again   h/Esc: back",
         Step::FileName => "Enter: accept   h/Esc: back   Ctrl-U: clear",
         Step::Nickname => "type a nickname   Enter: next   h/Esc: back",
         Step::EditNickname => "type a nickname   Enter: save   h/Esc: back",
@@ -624,6 +626,11 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
     let items = vec![
         ListItem::new("Set defaults"),
         ListItem::new(format!("Profile stats: {}", app.stats_mode.label())),
+        ListItem::new(if app.cache_prompt_skip {
+            "Cache cleanup prompt: don't ask (always clean)"
+        } else {
+            "Cache cleanup prompt: ask"
+        }),
         ListItem::new("Check for updates"),
         ListItem::new(format!("Theme: {}", theme::THEMES[app.theme_index].name)),
         ListItem::new(format!(
@@ -894,7 +901,7 @@ fn draw_profile_select(frame: &mut Frame, app: &App, area: Rect) {
     let rows = Layout::vertical([Constraint::Length(3), Constraint::Min(1)]).split(area);
     frame.render_widget(
         Paragraph::new(vec![
-            heading("Step 1/13 - Profile"),
+            heading("Step 1/14 - Profile"),
             Line::from(Span::styled(
                 "Pick the defaults this VM starts from; the wizard is pre-filled from it.",
                 dim(),
@@ -1446,7 +1453,7 @@ fn ram_host_lines(app: &App, show_requirement: bool) -> Vec<Line<'static>> {
 
 fn draw_ram(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 3/13 - RAM"),
+        heading("Step 3/14 - RAM"),
         Line::from(""),
         Line::from("How much RAM should the VM get?"),
         Line::from(""),
@@ -1495,7 +1502,7 @@ fn draw_edit_memory(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_disk_size(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 2/13 - Disk size"),
+        heading("Step 2/14 - Disk size"),
         Line::from(""),
         Line::from("How large should the VM disk be?"),
         Line::from(""),
@@ -1545,7 +1552,7 @@ fn draw_net_list(frame: &mut Frame, app: &App, area: Rect, title: &str) {
 fn draw_network(frame: &mut Frame, app: &App, area: Rect) {
     let rows = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).split(area);
     frame.render_widget(
-        Paragraph::new(vec![heading("Step 4/13 - Network access"), Line::from("")]),
+        Paragraph::new(vec![heading("Step 4/14 - Network access"), Line::from("")]),
         rows[0],
     );
     draw_net_list(frame, app, rows[1], "Network access");
@@ -1604,7 +1611,7 @@ fn draw_edit_menu(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_usb_ask(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 5/13 - USB devices"),
+        heading("Step 5/14 - USB devices"),
         Line::from(""),
         Line::from("Do you need access to specific USB devices?"),
         Line::from(""),
@@ -1799,7 +1806,7 @@ fn draw_account(frame: &mut Frame, app: &mut App, area: Rect) {
     .split(area);
 
     frame.render_widget(
-        Paragraph::new(vec![heading("Step 6/13 - Account"), Line::from("")]),
+        Paragraph::new(vec![heading("Step 6/14 - Account"), Line::from("")]),
         rows[0],
     );
 
@@ -1996,7 +2003,7 @@ fn package_line(package: &PackageCheck) -> Line<'static> {
 
 fn draw_git_ask(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 7/13 - Git"),
+        heading("Step 7/14 - Git"),
         Line::from(""),
         Line::from("Do you want to use git in the VM?"),
         Line::from(""),
@@ -2036,7 +2043,7 @@ fn draw_git_ask(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_gui_ask(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 8/13 - GUI application"),
+        heading("Step 8/14 - GUI application"),
         Line::from(""),
         Line::from("Do you plan on making a GUI application?"),
         Line::from(""),
@@ -2065,7 +2072,7 @@ fn draw_editor_ask(frame: &mut Frame, app: &App, area: Rect) {
     let rows = Layout::vertical([Constraint::Length(3), Constraint::Min(1)]).split(area);
     frame.render_widget(
         Paragraph::new(vec![
-            heading("Step 9/13 - Editor"),
+            heading("Step 9/14 - Editor"),
             Line::from(""),
             Line::from("Which editor should the VM get?"),
         ]),
@@ -2096,7 +2103,7 @@ fn draw_tool_select(frame: &mut Frame, app: &App, area: Rect) {
     .split(area);
     frame.render_widget(
         Paragraph::new(vec![
-            heading("Step 10/13 - AI coding tool"),
+            heading("Step 10/14 - AI coding tool"),
             Line::from(""),
             Line::from(Span::styled(
                 if app.tools_loading {
@@ -2183,7 +2190,7 @@ fn draw_tool_add(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_packages(frame: &mut Frame, app: &App, area: Rect) {
     let lines = vec![
-        heading("Step 11/13 - Packages"),
+        heading("Step 11/14 - Packages"),
         Line::from(""),
         Line::from("Extra packages to install (comma separated, optional):"),
         Line::from(""),
@@ -2206,9 +2213,38 @@ fn draw_packages(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
 
+fn draw_cache_ask(frame: &mut Frame, app: &App, area: Rect) {
+    let mut lines = vec![
+        heading("Step 12/14 - Cache cleanup"),
+        Line::from(""),
+        Line::from("Clean up the unused yay/pacman cache to free space?"),
+        Line::from(""),
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled("[y]", accent().add_modifier(Modifier::BOLD)),
+            Span::raw(" yes (recommended)     "),
+            Span::styled("[n]", accent().add_modifier(Modifier::BOLD)),
+            Span::raw(" no     "),
+            Span::styled("[d]", accent().add_modifier(Modifier::BOLD)),
+            Span::raw(" don't ask again"),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Removes cached packages and the yay build folder inside the VM, not on this computer.",
+            dim(),
+        )),
+        Line::from(Span::styled(
+            "\"Don't ask again\" always cleans and can be reset in Settings.",
+            dim(),
+        )),
+    ];
+    push_error(&mut lines, app);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
 fn draw_filename(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 12/13 - Launch script"),
+        heading("Step 13/14 - Launch script"),
         Line::from(""),
         Line::from("Name of the script that will boot the VM:"),
         Line::from(""),
@@ -2244,7 +2280,7 @@ fn draw_filename(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_nickname(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 13/13 - Nickname"),
+        heading("Step 14/14 - Nickname"),
         Line::from(""),
         Line::from("Nickname shown in the VM lists:"),
         Line::from(""),
@@ -2448,6 +2484,14 @@ fn draw_confirm(frame: &mut Frame, app: &App, area: Rect) {
         "yes".to_string()
     };
     lines.push(recap_line("Git", &git));
+    let cache = if !app.clean_cache {
+        "no".to_string()
+    } else if app.cache_prompt_skip {
+        "yes (always)".to_string()
+    } else {
+        "yes".to_string()
+    };
+    lines.push(recap_line("Cache cleanup", &cache));
     lines.push(recap_line(
         "GUI tools",
         if app.gui {
@@ -2848,6 +2892,7 @@ mod tests {
             Step::ToolSelect,
             Step::ToolAdd,
             Step::Packages,
+            Step::CacheAsk,
             Step::FileName,
             Step::Confirm,
             Step::EditMenu,
@@ -3017,6 +3062,19 @@ mod tests {
     }
 
     #[test]
+    fn cache_prompt_and_settings_state_render() {
+        let mut app = app_at(Step::CacheAsk);
+        let text = render(&mut app);
+        assert!(text.contains("yes (recommended)"));
+        assert!(text.contains("don't ask again"));
+
+        let mut app = app_at(Step::Settings);
+        assert!(render(&mut app).contains("Cache cleanup prompt: ask"));
+        app.cache_prompt_skip = true;
+        assert!(render(&mut app).contains("don't ask (always clean)"));
+    }
+
+    #[test]
     fn confirm_recaps_git_and_its_warning() {
         let mut app = app_at(Step::Confirm);
         app.git = true;
@@ -3024,6 +3082,7 @@ mod tests {
         app.git_config = Some("[user]\n\tname = Test\n".into());
         let text = render(&mut app);
         assert!(text.contains("global config imported"));
+        assert!(text.contains("Cache cleanup"));
 
         app.git_config = None;
         app.git_config_warning = Some("Git config wasn't sent - use Inject to add it.".into());

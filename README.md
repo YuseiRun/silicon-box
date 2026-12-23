@@ -73,8 +73,9 @@ No Python is required.
   in both; vim mode shows the current mode - `NORMAL`, `INSERT`,
   `VISUAL`, `VISUAL LINE`, `VISUAL BLOCK` - in the footer), pick a theme,
   choose whether language presets default to their **min** or
-  **recommended** stats (min by default), toggle the banner, edit the
-  defaults and **Check for updates**: it lists
+  **recommended** stats (min by default), toggle whether the cache-cleanup
+  question is asked, toggle the banner, edit the defaults and
+  **Check for updates**: it lists
   pending pacman updates and compares the local Arch ISO with the mirror.
   `d` downloads a newer ISO as `.new` and only swaps it in once the
   download has finished (the old one becomes
@@ -144,10 +145,13 @@ you to ask AI to do it at that path.
    recommended way to test GUI apps headlessly and take screenshots
 9. **Extra packages** - comma separated; they are resolved inside the VM
    (pacman first, then the AUR) and a broken one is skipped
-10. **Launch script name** - defaults to `run-{SIZE}GB-{A|I|L|N}.sh`
+10. **Cache cleanup** - remove the unused yay/pacman cache inside the VM
+    to free space (recommended yes); `d` always cleans and stops asking,
+    and Settings can turn the question back on
+11. **Launch script name** - defaults to `run-{SIZE}GB-{A|I|L|N}.sh`
     (A=All, I=Internet only, L=LAN only, N=None); existing files get a
     `-1`, `-2`, ... suffix
-11. **Confirm** - then the TUI runs the install and streams the progress
+12. **Confirm** - then the TUI runs the install and streams the progress
 
 Navigation is vim-flavoured: `j`/`k` move, `h`/Esc go back, `g`/`G` jump.
 On the account screen `Esc` switches between INSERT and NORMAL mode,

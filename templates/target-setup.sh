@@ -56,4 +56,5 @@ if command -v rustup >/dev/null 2>&1; then
     sudo -u @USERNAME@ -H rustup default stable
 fi
 
+@CACHE_CLEANUP@
 echo '### [target] TARGET_SETUP_OK'

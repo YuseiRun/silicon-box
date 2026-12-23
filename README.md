@@ -50,6 +50,15 @@ Running / creating VMs:
 - The Arch ISO (downloaded once into `~/.local/share/silicon-box/`) and roughly 15 GB free disk
 - Linux for USB device discovery (reads sysfs); the TUI itself builds on macOS and Windows too
 
+Do **not** run silicon-box as root (`sudo ./silicon-box`). It only needs root
+for one thing - installing the udev rule for USB passthrough - and the TUI
+asks for the sudo password when it does that. Running the whole app as root
+makes the VM folders, launch scripts, `usb.rules` and the registry
+(`~/.local/share/silicon-box/registry.db`) root-owned, so later runs as your
+user can no longer edit or delete them; with sudo's default `HOME=/root` it
+would also use `/root/.local/share/silicon-box` instead of your own registry
+and ISO folder.
+
 No Python is required.
 
 ## Start screen

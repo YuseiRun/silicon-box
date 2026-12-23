@@ -58,6 +58,8 @@ pub enum Step {
     ExpandSize,
     EditMenu,
     EditUsb,
+    /// password prompt for installing/removing the USB udev rule
+    UsbSudo,
     EditNet,
     EditMemory,
     EditNickname,
@@ -157,6 +159,38 @@ impl NetMode {
             NetMode::None => 'N',
         }
     }
+}
+
+/// What the udev rule for a VM's USB devices needs: (re)install or remove.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsbRuleAction {
+    Install,
+    Remove,
+}
+
+/// How the helper is started: directly as root, via cached sudo, or with a
+/// password typed into the prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SudoMode {
+    Root,
+    Cached,
+    Password,
+}
+
+/// The USB udev rule waiting for the sudo answer.
+#[derive(Clone, Debug)]
+pub struct UsbRulePrompt {
+    pub helper: PathBuf,
+    /// /etc/udev/rules.d/99-silicon-box-<nickname>.rules
+    pub link: PathBuf,
+    pub count: usize,
+    pub action: UsbRuleAction,
+    pub mode: SudoMode,
+    /// masked sudo password, cleared after every attempt
+    pub password: TextInput,
+    pub error: Option<String>,
+    /// escalation program ("sudo"; tests point it at a fake script)
+    pub sudo: String,
 }
 
 #[derive(Clone, Debug)]
@@ -606,6 +640,8 @@ pub struct App {
     pub usb_selected: Vec<bool>,
     pub usb_cursor: usize,
     pub want_usb: bool,
+    /// udev rule install/remove waiting for the sudo password
+    pub usb_prompt: Option<UsbRulePrompt>,
     pub username: TextInput,
     pub password: TextInput,
     pub root_password: TextInput,
@@ -776,6 +812,7 @@ impl App {
             usb_selected,
             usb_cursor: 0,
             want_usb: false,
+            usb_prompt: None,
             username: TextInput::new(&username),
             password: TextInput::new(&password),
             root_password: TextInput::new(&password),
@@ -940,6 +977,14 @@ impl App {
                 self.iso_local_date = self
                     .local_iso()
                     .and_then(|path| generate::iso_build_date(&path));
+            }
+            if success && finished_job == Some(Job::Install) {
+                let count = self.selected_usb_count();
+                if count > 0 {
+                    let out = self.wizard_vm_dir();
+                    let nickname = self.vm_file_stem();
+                    self.ask_usb_rule(&out, &nickname, count);
+                }
             }
         }
     }
@@ -1139,7 +1184,8 @@ impl App {
             | Step::ProfileName
             | Step::ImportPath
             | Step::ExtractPath
-            | Step::ExtractDest => Mode::Insert,
+            | Step::ExtractDest
+            | Step::UsbSudo => Mode::Insert,
             _ => Mode::Normal,
         }
     }
@@ -1278,8 +1324,18 @@ impl App {
         self.selected_vm = None;
         self.confirm_remove = None;
         self.found_vm = None;
+        let rule_link = disk
+            .as_ref()
+            .and_then(|path| path.file_stem())
+            .map(|stem| generate::usb_rule_dest(&stem.to_string_lossy()));
         self.notice = Some(if self.delete_files {
-            "VM and its files deleted.".to_string()
+            match rule_link {
+                Some(link) if link.symlink_metadata().is_ok() => format!(
+                    "VM and its files deleted. Its udev rule is dangling now - remove it with: sudo rm {} && sudo udevadm control --reload-rules",
+                    link.display()
+                ),
+                _ => "VM and its files deleted.".to_string(),
+            }
         } else {
             "VM removed from the list (the files stay on disk).".to_string()
         });
@@ -2312,23 +2368,100 @@ impl App {
 
     fn apply_usb_edit(&mut self) {
         let out = cwd();
+        self.apply_usb_edit_in(&out);
+    }
+
+    /// Save the USB selection into the launch script and the udev rule, then
+    /// ask for sudo (or finish with a notice when there is nothing to do).
+    fn apply_usb_edit_in(&mut self, out: &Path) {
         let usbs = self.selected_usbs();
         let count = usbs.len();
-        match generate::write_run_script(
-            &out,
+        let nickname = sanitize_stem(self.vm_disk_name().trim_end_matches(".qcow2"));
+        let result = generate::write_run_script(
+            out,
             &self.script_name,
             self.net_mode(),
             &usbs,
             &self.vm_disk_name(),
             self.memory_gib.unwrap_or(4),
-        ) {
+        )
+        .and_then(|path| {
+            generate::write_usb_rules(out, &nickname, &usbs)?;
+            Ok(path)
+        });
+        match result {
             Ok(path) => {
                 self.generated = Some(vec![path]);
-                self.notice = Some(format!("USB passthrough updated: {count} device(s)."));
                 self.error = None;
-                self.step = Step::Done;
+                self.ask_usb_rule(out, &nickname, count);
             }
             Err(err) => self.error = Some(format!("failed to update run-vm.sh: {err}")),
+        }
+    }
+
+    /// Open the sudo prompt when the udev rule has to change, otherwise show
+    /// the manual command and go to Done.
+    fn ask_usb_rule(&mut self, out: &Path, nickname: &str, count: usize) {
+        let link = generate::usb_rule_dest(nickname);
+        let Some(action) = usb_rule_action(count, link.symlink_metadata().is_ok()) else {
+            self.notice = Some(usb_notice(out, count));
+            self.step = Step::Done;
+            return;
+        };
+        self.usb_prompt = Some(UsbRulePrompt {
+            helper: out.join(generate::USB_HELPER),
+            link,
+            count,
+            action,
+            mode: sudo_mode(is_root(), sudo_cached(SUDO)),
+            password: TextInput::new(""),
+            error: None,
+            sudo: SUDO.to_string(),
+        });
+        self.step = Step::UsbSudo;
+    }
+
+    fn handle_usb_sudo_key(&mut self, key: KeyEvent) {
+        let outcome = match self.usb_prompt.as_mut() {
+            Some(prompt) => prompt.password.handle(key, false),
+            None => Outcome::Cancel,
+        };
+        match outcome {
+            Outcome::Submit => self.run_usb_prompt(),
+            Outcome::Cancel => {
+                let skipped = self.usb_prompt.take().map(|prompt| match prompt.action {
+                    UsbRuleAction::Remove => format!(
+                        "USB rule not removed. Run \"sudo {} --remove\" later.",
+                        prompt.helper.display()
+                    ),
+                    UsbRuleAction::Install => format!(
+                        "USB rule not changed. Run \"sudo {}\" later.",
+                        prompt.helper.display()
+                    ),
+                });
+                self.notice = skipped.or_else(|| Some("USB rule not changed.".into()));
+                self.step = Step::Done;
+            }
+            Outcome::Handled => {}
+        }
+    }
+
+    fn run_usb_prompt(&mut self) {
+        let outcome = match self.usb_prompt.as_mut() {
+            Some(prompt) => prompt.execute(),
+            None => return,
+        };
+        match outcome {
+            Ok(notice) => {
+                self.usb_prompt = None;
+                self.notice = Some(notice);
+                self.step = Step::Done;
+            }
+            Err(err) => {
+                if let Some(prompt) = self.usb_prompt.as_mut() {
+                    prompt.error = Some(err);
+                }
+            }
         }
     }
 
@@ -3222,6 +3355,8 @@ impl App {
                 _ => {}
             },
 
+            Step::UsbSudo => self.handle_usb_sudo_key(key),
+
             Step::EditNet => match code {
                 KeyCode::Up | KeyCode::Char('k') => {
                     self.net_index = (self.net_index + NetMode::ALL.len() - 1) % NetMode::ALL.len();
@@ -3612,6 +3747,9 @@ impl App {
                         Ok(files) => {
                             self.generated = Some(files);
                             self.error = None;
+                            if self.selected_usb_count() > 0 {
+                                self.notice = Some(usb_notice(&out, self.selected_usb_count()));
+                            }
                             self.install_disk_existed = disk.exists();
                             self.install_log_saved = None;
                             self.confirm_delete_scripts = false;
@@ -3630,7 +3768,9 @@ impl App {
                         Ok(files) => {
                             self.generated = Some(files);
                             self.error = None;
-                            self.step = Step::Done;
+                            let count = self.selected_usb_count();
+                            let nickname = self.vm_file_stem();
+                            self.ask_usb_rule(&out, &nickname, count);
                         }
                         Err(err) => self.error = Some(err),
                     }
@@ -3953,9 +4093,149 @@ fn unique_log_path(dir: &Path, base: &str) -> PathBuf {
     }
 }
 
+const SUDO: &str = "sudo";
+
+/// Which udev action the current USB selection needs, if any: install/update
+/// while devices are selected, remove once the list is empty (and installed).
+pub fn usb_rule_action(count: usize, link_exists: bool) -> Option<UsbRuleAction> {
+    if count > 0 {
+        Some(UsbRuleAction::Install)
+    } else if link_exists {
+        Some(UsbRuleAction::Remove)
+    } else {
+        None
+    }
+}
+
+/// How to escalate: root needs nothing, a cached sudo timestamp needs no
+/// password, otherwise the prompt asks for one.
+pub fn sudo_mode(root: bool, cached: bool) -> SudoMode {
+    if root {
+        SudoMode::Root
+    } else if cached {
+        SudoMode::Cached
+    } else {
+        SudoMode::Password
+    }
+}
+
+fn is_root() -> bool {
+    Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim() == "0")
+        .unwrap_or(false)
+}
+
+fn sudo_cached(sudo: &str) -> bool {
+    Command::new(sudo)
+        .args(["-n", "true"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+/// argv used to run the helper: (program, args).
+fn usb_helper_command(sudo: &str, helper: &Path, mode: SudoMode) -> (String, Vec<String>) {
+    let helper = helper.display().to_string();
+    match mode {
+        SudoMode::Root => (helper, Vec::new()),
+        SudoMode::Cached => (sudo.to_string(), vec!["-n".into(), helper]),
+        // -S reads the password from stdin, -p "" hides sudo's own prompt
+        SudoMode::Password => (
+            sudo.to_string(),
+            vec!["-S".into(), "-p".into(), String::new(), helper],
+        ),
+    }
+}
+
+/// Run the helper, feeding the sudo password on stdin when it is needed.
+fn run_usb_helper(sudo: &str, helper: &Path, mode: SudoMode, password: &str) -> Result<(), String> {
+    let (program, args) = usb_helper_command(sudo, helper, mode);
+    let mut command = Command::new(&program);
+    command.args(&args);
+    if mode == SudoMode::Password {
+        command.stdin(Stdio::piped());
+    }
+    command.stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|err| format!("could not run {program}: {err}"))?;
+    if mode == SudoMode::Password {
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            let _ = writeln!(stdin, "{password}");
+        }
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|err| format!("{program} failed: {err}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(sudo_failure(&String::from_utf8_lossy(&out.stderr)))
+    }
+}
+
+/// Best message from sudo's stderr (wrong password, missing command, ...).
+fn sudo_failure(stderr: &str) -> String {
+    let text = stderr.trim();
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("try again") || lower.contains("incorrect password") {
+        return "Wrong sudo password - try again, or Esc to skip.".to_string();
+    }
+    if text.is_empty() {
+        "sudo failed - check the password, or run the command by hand.".to_string()
+    } else {
+        format!("sudo failed: {text}")
+    }
+}
+
+impl UsbRulePrompt {
+    /// Run the helper with this prompt's mode. Returns the success notice;
+    /// the password is dropped after every attempt, successful or not.
+    fn execute(&mut self) -> Result<String, String> {
+        if self.mode == SudoMode::Password && self.password.value.is_empty() {
+            return Err("Enter your sudo password (Esc to skip).".into());
+        }
+        let result = run_usb_helper(&self.sudo, &self.helper, self.mode, &self.password.value);
+        self.password.value.clear();
+        self.password.cursor = 0;
+        result.map(|()| match self.action {
+            UsbRuleAction::Install => format!(
+                "udev rule installed for {} USB device(s). Restart a running VM to use the new list.",
+                self.count
+            ),
+            UsbRuleAction::Remove => {
+                "udev rule removed - the USB devices are back to the host.".to_string()
+            }
+        })
+    }
+}
+
+/// Notice after the USB selection changed: what to run, and that the host
+/// loses the devices while the VM runs.
+fn usb_notice(dir: &Path, count: usize) -> String {
+    let helper = dir.join(generate::USB_HELPER);
+    if count == 0 {
+        format!(
+            "USB passthrough updated: 0 device(s). Run \"sudo {} --remove\" to drop the udev rule.",
+            helper.display()
+        )
+    } else {
+        format!(
+            "USB passthrough updated: {count} device(s). Run \"sudo {}\" to install the udev rule that lets QEMU use them - while the VM runs, the host cannot use those USB devices.",
+            helper.display()
+        )
+    }
+}
+
 /// Keep a name boring enough for a file name and the generated shell
 /// scripts: letters, digits, '.', '_' and '-'.
-fn sanitize_stem(raw: &str) -> String {
+pub(crate) fn sanitize_stem(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| {
@@ -5064,5 +5344,152 @@ mod tests {
 
         fs::remove_dir_all(&dir).unwrap();
         let _ = fs::remove_file(&db);
+    }
+
+    #[test]
+    fn usb_notice_explains_the_helper_and_host_loss() {
+        let notice = usb_notice(Path::new("/vms/drobo"), 2);
+        assert!(notice.contains("sudo /vms/drobo/install-usb-rules.sh"));
+        assert!(notice.contains("2 device(s)"));
+        assert!(notice.contains("host cannot use"));
+
+        let removed = usb_notice(Path::new("/vms/drobo"), 0);
+        assert!(removed.contains("--remove"));
+    }
+
+    fn usb_device() -> UsbDevice {
+        UsbDevice {
+            vendor: "045e".into(),
+            product: "02c4".into(),
+            name: "Kinect".into(),
+            bus: "4".into(),
+            port: "6".into(),
+            speed: "5000".into(),
+        }
+    }
+
+    #[test]
+    fn usb_rule_action_follows_the_selection() {
+        // devices selected: always install/update, even when a rule exists
+        assert_eq!(usb_rule_action(2, false), Some(UsbRuleAction::Install));
+        assert_eq!(usb_rule_action(2, true), Some(UsbRuleAction::Install));
+        // last device removed: remove the installed rule
+        assert_eq!(usb_rule_action(0, true), Some(UsbRuleAction::Remove));
+        // nothing selected and nothing installed: nothing to do
+        assert_eq!(usb_rule_action(0, false), None);
+    }
+
+    #[test]
+    fn sudo_mode_prefers_root_then_cache() {
+        assert_eq!(sudo_mode(true, false), SudoMode::Root);
+        assert_eq!(sudo_mode(true, true), SudoMode::Root);
+        assert_eq!(sudo_mode(false, true), SudoMode::Cached);
+        assert_eq!(sudo_mode(false, false), SudoMode::Password);
+    }
+
+    #[test]
+    fn usb_helper_command_hides_the_sudo_prompt() {
+        let helper = Path::new("/vms/drobo/install-usb-rules.sh");
+        let (program, args) = usb_helper_command("sudo", helper, SudoMode::Root);
+        assert_eq!(program, "/vms/drobo/install-usb-rules.sh");
+        assert!(args.is_empty());
+
+        let (program, args) = usb_helper_command("sudo", helper, SudoMode::Cached);
+        assert_eq!(program, "sudo");
+        assert_eq!(args, ["-n", "/vms/drobo/install-usb-rules.sh"]);
+
+        let (program, args) = usb_helper_command("sudo", helper, SudoMode::Password);
+        assert_eq!(program, "sudo");
+        assert_eq!(args, ["-S", "-p", "", "/vms/drobo/install-usb-rules.sh"]);
+    }
+
+    #[test]
+    fn sudo_failure_explains_wrong_passwords() {
+        assert!(sudo_failure("Sorry, try again.").contains("Wrong sudo password"));
+        assert!(sudo_failure("sudo: a command was not found").contains("a command was not found"));
+        assert!(sudo_failure("").contains("sudo failed"));
+    }
+
+    #[test]
+    fn usb_edit_writes_the_rule_and_opens_the_sudo_prompt() {
+        let dir = std::env::temp_dir().join(format!("silicon-box-usb-edit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut app = App::with_registry(vec![usb_device()], None);
+        app.usb_selected = vec![true];
+        app.script_name = "run.sh".into();
+        app.found_vm = None; // disk name falls back to vm.qcow2
+        app.apply_usb_edit_in(&dir);
+
+        assert!(dir.join(generate::USB_RULES).is_file());
+        assert!(dir.join(generate::USB_HELPER).is_file());
+        assert_eq!(app.step, Step::UsbSudo);
+        let prompt = app.usb_prompt.as_ref().unwrap();
+        assert_eq!(prompt.action, UsbRuleAction::Install);
+        assert_eq!(prompt.count, 1);
+        assert!(prompt.helper.ends_with(generate::USB_HELPER));
+        assert_eq!(prompt.link, generate::usb_rule_dest("vm"));
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn usb_prompt_runs_the_helper_and_drops_the_password() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("silicon-box-usb-sudo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // fake sudo: no cached timestamp; -S reads the password and only runs
+        // the helper when it is "secret"
+        let sudo = dir.join("sudo");
+        fs::write(
+            &sudo,
+            r#"#!/bin/bash
+if [ "$1" = "-n" ]; then exit 1; fi
+read -r password
+if [ "$password" != "secret" ]; then
+    echo "Sorry, try again." >&2
+    exit 1
+fi
+shift 3
+exec "$@"
+"#,
+        )
+        .unwrap();
+        let helper = dir.join("helper.sh");
+        fs::write(&helper, "#!/bin/bash\nexit 0\n").unwrap();
+        for path in [&sudo, &helper] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let mut prompt = UsbRulePrompt {
+            helper: helper.clone(),
+            link: dir.join("99-test.rules"),
+            count: 2,
+            action: UsbRuleAction::Install,
+            mode: SudoMode::Password,
+            password: TextInput::new("secret"),
+            error: None,
+            sudo: sudo.display().to_string(),
+        };
+
+        let notice = prompt.execute().unwrap();
+        assert!(notice.contains("2 USB device(s)"));
+        assert!(prompt.password.value.is_empty());
+
+        prompt.password = TextInput::new("wrong");
+        let err = prompt.execute().unwrap_err();
+        assert!(err.contains("Wrong sudo password"));
+        assert!(prompt.password.value.is_empty());
+
+        // the password was dropped: a retry asks for it instead of reusing it
+        let err = prompt.execute().unwrap_err();
+        assert!(err.contains("Enter your sudo password"));
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

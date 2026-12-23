@@ -10,8 +10,8 @@ use ratatui::{
 
 use crate::{
     app::{
-        default_vm_dir, App, Editor, Job, NetMode, Step, ACCOUNT_FIELDS, DEFAULT_EXTRACT_COMMAND,
-        DEFAULT_KEYS, INITIAL_DISK, INITIAL_RAM,
+        default_vm_dir, App, Editor, Job, NetMode, Step, SudoMode, UsbRuleAction, ACCOUNT_FIELDS,
+        DEFAULT_EXTRACT_COMMAND, DEFAULT_KEYS, INITIAL_DISK, INITIAL_RAM,
     },
     generate,
     input::{Mode, TextInput},
@@ -98,6 +98,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Step::ProfileName => draw_profile_name(frame, app, body),
         Step::ProfileConflict => draw_profile_conflict(frame, app, body),
         Step::VmMenu => draw_vm_menu(frame, app, body),
+        Step::UsbSudo => draw_usb_sudo(frame, app, body),
         Step::ExpandSize => draw_expand(frame, app, body),
         _ => {
             let cols = Layout::horizontal([Constraint::Min(30), Constraint::Length(SIDEBAR_WIDTH)])
@@ -393,6 +394,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         Step::Confirm => "Enter: create the VM now   s: only save scripts   h/Esc: back",
         Step::EditMenu => "j/k: choose   Enter: select   h/Esc: back",
         Step::EditUsb => "j/k: move   Space: toggle   Enter: apply   h/Esc: back",
+        Step::UsbSudo => "type the sudo password   Enter: run   Esc: skip",
         Step::EditNet => "j/k: choose   Enter: apply   h/Esc: back",
         Step::EditMemory => "type GiB   Enter: apply   h/Esc: back   Ctrl-U: clear",
         Step::ExpandSize => "Enter: expand   h/Esc: back   Ctrl-U: clear",
@@ -1661,6 +1663,76 @@ fn draw_edit_usb(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
+fn draw_usb_sudo(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(prompt) = &app.usb_prompt else {
+        return;
+    };
+    let rows = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).split(area);
+    let title = match prompt.action {
+        UsbRuleAction::Install => "Install USB access rule",
+        UsbRuleAction::Remove => "Remove USB access rule",
+    };
+    frame.render_widget(
+        Paragraph::new(vec![heading(title), Line::from("")]),
+        rows[0],
+    );
+
+    let command = match prompt.mode {
+        SudoMode::Root => prompt.helper.display().to_string(),
+        SudoMode::Cached => format!("sudo -n {}", prompt.helper.display()),
+        SudoMode::Password => format!("sudo {}", prompt.helper.display()),
+    };
+    let mut lines = vec![
+        Line::from(Span::styled("Will run:", dim())),
+        Line::from(Span::styled(format!("  {command}"), accent())),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("Why: ", bold()),
+            Span::raw(match prompt.action {
+                UsbRuleAction::Install => format!(
+                    "it links {} to this VM's usb.rules and reloads udev, so QEMU can open the {} selected USB device(s).",
+                    prompt.link.display(),
+                    prompt.count
+                ),
+                UsbRuleAction::Remove => format!(
+                    "it removes {} and reloads udev, so the USB devices go back to the host.",
+                    prompt.link.display()
+                ),
+            }),
+        ]),
+        Line::from(""),
+    ];
+    if prompt.action == UsbRuleAction::Install {
+        lines.push(Line::from(Span::styled(
+            "Heads up: while the VM is running, the host cannot use those USB devices - unmount them on the host first.",
+            Style::default().fg(theme::theme().warning),
+        )));
+        lines.push(Line::from(""));
+    }
+    if prompt.mode == SudoMode::Password {
+        let base = Style::default().fg(theme::theme().input);
+        let sel = Style::default().fg(Color::Black).bg(theme::theme().input);
+        let mut spans = vec![Span::styled("sudo password: ", bold())];
+        spans.extend(input_spans(&prompt.password, true, 32, base, sel));
+        lines.push(Line::from(spans));
+    }
+    if let Some(err) = &prompt.error {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!("  ! {err}"),
+            Style::default().fg(theme::theme().error),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled("[Enter]", accent().add_modifier(Modifier::BOLD)),
+        Span::raw(" run     "),
+        Span::styled("[Esc]", accent().add_modifier(Modifier::BOLD)),
+        Span::raw(" skip (the rule stays as it is)"),
+    ]));
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), rows[1]);
+}
+
 fn input_spans(
     input: &TextInput,
     masked: bool,
@@ -2732,6 +2804,30 @@ mod tests {
             assert!(text.contains("██"), "{step:?} missing logo");
             assert!(text.contains("CONFIGURATION"), "{step:?} missing sidebar");
         }
+    }
+
+    #[test]
+    fn usb_sudo_screen_shows_the_command_and_warning() {
+        use crate::app::{SudoMode, UsbRuleAction, UsbRulePrompt};
+        use crate::input::TextInput;
+
+        let mut app = app_at(Step::UsbSudo);
+        app.usb_prompt = Some(UsbRulePrompt {
+            helper: std::path::PathBuf::from("/vms/drobo/install-usb-rules.sh"),
+            link: std::path::PathBuf::from("/etc/udev/rules.d/99-silicon-box-drobo.rules"),
+            count: 2,
+            action: UsbRuleAction::Install,
+            mode: SudoMode::Password,
+            password: TextInput::new("hunter2"),
+            error: None,
+            sudo: "sudo".into(),
+        });
+        let text = render(&mut app);
+        assert!(text.contains("Install USB access rule"));
+        assert!(text.contains("sudo /vms/drobo/install-usb-rules.sh"));
+        assert!(text.contains("host cannot use those USB devices"));
+        assert!(text.contains("*******"));
+        assert!(!text.contains("hunter2"));
     }
 
     #[test]

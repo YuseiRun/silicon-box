@@ -20,12 +20,9 @@ impl App {
                         }
                         let line = sanitize(&line);
                         if !line.is_empty() {
+                            // kept whole: the log is written to a file when
+                            // a job fails (lines are already clamped)
                             state.log.push(line);
-                            // the VM creation log is kept whole: it is
-                            // written to a file when the install fails
-                            if state.job != Job::Install && state.log.len() > 2000 {
-                                state.log.remove(0);
-                            }
                         }
                     }
                     InstallMsg::Done(result) => {
@@ -58,11 +55,19 @@ impl App {
                 }
             }
             if extract_failed {
+                // keep the whole failure next to the VM for later reading
+                let folder = self
+                    .found_vm
+                    .as_ref()
+                    .and_then(|(path, _)| path.parent().map(Path::to_path_buf))
+                    .unwrap_or_else(|| self.work_dir());
+                let base = format!("{}-extract", self.vm_file_stem());
+                self.save_log(&folder, &base);
                 // stay in the app so the path can be changed and retried
                 self.extract_tail = self
                     .install
                     .as_ref()
-                    .map(|state| state.log.iter().rev().take(6).rev().cloned().collect())
+                    .map(|state| state.log.iter().rev().take(10).rev().cloned().collect())
                     .unwrap_or_default();
                 self.reload_extractions();
                 self.extract_index = 0;
@@ -127,6 +132,31 @@ impl App {
         }
     }
 
+    /// The finished job's whole log, ending with the error when it failed.
+    fn job_log(state: &InstallState) -> String {
+        let mut text = state.log.join("\n");
+        if let Some(Err(err)) = &state.result {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&format!("error: {err}"));
+        }
+        text
+    }
+
+    /// Write the finished job's log into `folder` as `base.log`
+    /// (`base-1.log`, ... when the name is taken) and remember the path.
+    fn save_log(&mut self, folder: &Path, base: &str) -> Option<PathBuf> {
+        let log = self.install.as_ref().map(Self::job_log).unwrap_or_default();
+        let path = unique_log_path(folder, base);
+        if std::fs::write(&path, format!("{log}\n")).is_ok() {
+            self.install_log_saved = Some(path.clone());
+            Some(path)
+        } else {
+            None
+        }
+    }
+
     /// After a failed VM creation: drop the half-written disk (unless an
     /// older image was already there) and keep the whole installer log next
     /// to the VM as NICKNAME.log (NICKNAME-1.log, ... when the name is taken).
@@ -135,24 +165,9 @@ impl App {
         if !self.install_disk_existed {
             self.install_disk_removed = std::fs::remove_file(self.wizard_disk_path()).is_ok();
         }
-        let log = self
-            .install
-            .as_ref()
-            .map(|state| {
-                let mut text = state.log.join("\n");
-                if let Some(Err(err)) = &state.result {
-                    if !text.is_empty() {
-                        text.push('\n');
-                    }
-                    text.push_str(&format!("error: {err}"));
-                }
-                text
-            })
-            .unwrap_or_default();
-        let path = unique_log_path(&self.wizard_vm_dir(), &self.vm_file_stem());
-        if std::fs::write(&path, format!("{log}\n")).is_ok() {
-            self.install_log_saved = Some(path);
-        }
+        let folder = self.wizard_vm_dir();
+        let stem = self.vm_file_stem();
+        self.save_log(&folder, &stem);
         self.confirm_delete_scripts = self
             .generated
             .as_ref()
@@ -189,7 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn log_tracks_stages_and_keeps_the_last_lines() {
+    fn log_tracks_stages_and_keeps_every_line() {
         let mut temp = bare_app("install-log");
         let app = &mut temp.app;
         let tx = start_fake(app, Job::EditNet);
@@ -206,13 +221,14 @@ mod tests {
             [">> booting the appliance", "ok"]
         );
 
-        // the log of an appliance job is capped at 2000 lines
+        // nothing is dropped from the log any more
         for n in 0..2100 {
             tx.send(InstallMsg::Line(format!("line {n}"))).unwrap();
         }
         app.poll_install();
         let log = &app.install.as_ref().unwrap().log;
-        assert_eq!(log.len(), 2000);
+        assert_eq!(log.len(), 2102);
+        assert_eq!(log[2], "line 0");
         assert_eq!(log.last().unwrap(), "line 2099");
     }
 
@@ -345,24 +361,42 @@ mod tests {
         app.step = Step::Installing;
         let tx = start_fake(app, Job::Extract);
 
-        for n in 0..10 {
+        for n in 0..12 {
             tx.send(InstallMsg::Line(format!("error {n}"))).unwrap();
         }
         tx.send(InstallMsg::Done(Err("boom".into()))).unwrap();
         app.poll_install();
         assert_eq!(app.step, Step::ExtractPath);
         assert!(app.error.as_ref().unwrap().contains("/root/secret"));
-        // only the last six log lines are kept for the retry screen
+        // the last ten log lines are shown for the retry screen
         assert_eq!(
             app.extract_tail,
             [
-                "error 4", "error 5", "error 6", "error 7", "error 8", "error 9"
+                "error 2", "error 3", "error 4", "error 5", "error 6", "error 7", "error 8",
+                "error 9", "error 10", "error 11"
             ]
         );
+        // the whole log is saved next to the VM
+        let saved = app.install_log_saved.clone().unwrap();
+        assert_eq!(saved, temp.dir.join("vm-extract.log"));
+        let log = std::fs::read_to_string(&saved).unwrap();
+        for n in 0..12 {
+            assert!(log.contains(&format!("error {n}\n")), "line {n} missing");
+        }
+        assert!(log.contains("error: boom"));
         assert!(app.extract_input_focus);
         assert_eq!(app.extract_index, 0);
         let entries = app.registry.as_ref().unwrap().extractions(&disk).unwrap();
         assert!(!entries[0].success);
+
+        // a second failure keeps the first log and writes a numbered one
+        let tx = start_fake(app, Job::Extract);
+        tx.send(InstallMsg::Line("second".into())).unwrap();
+        tx.send(InstallMsg::Done(Err("again".into()))).unwrap();
+        app.poll_install();
+        let saved = app.install_log_saved.clone().unwrap();
+        assert_eq!(saved, temp.dir.join("vm-extract-1.log"));
+        assert!(std::fs::read_to_string(&saved).unwrap().contains("second"));
     }
 
     #[test]

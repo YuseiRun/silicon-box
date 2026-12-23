@@ -1329,6 +1329,12 @@ fn draw_extract_path(frame: &mut Frame, app: &App, area: Rect) {
                 Style::default().fg(theme::theme().error),
             )));
         }
+        if let Some(path) = &app.install_log_saved {
+            lines.push(Line::from(Span::styled(
+                format!("Full log saved to {}", path.display()),
+                dim(),
+            )));
+        }
     }
 
     lines.extend([
@@ -3329,5 +3335,15 @@ mod tests {
         let hit = app.eye_hits[0].expect("password eye hitbox");
         app.handle_mouse(hit.x, hit.y);
         assert!(app.show_password);
+    }
+
+    #[test]
+    fn extract_screen_shows_the_saved_log() {
+        let mut app = app_at(Step::ExtractPath);
+        app.extract_tail = vec!["### EXTRACT_NO_SPACE need=10 available=1".into()];
+        app.install_log_saved = Some(std::path::PathBuf::from("/vms/drobo/drobo-extract.log"));
+        let text = render(&mut app);
+        assert!(text.contains("Last attempt:"));
+        assert!(text.contains("Full log saved to /vms/drobo/drobo-extract.log"));
     }
 }

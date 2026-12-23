@@ -201,6 +201,7 @@ impl App {
         let dest = self.extract_dest_path();
         let out = self.work_dir();
         self.extract_tail.clear();
+        self.install_log_saved = None;
         match generate::generate_extract(
             &self.vm_disk_name(),
             &path,

@@ -1,4 +1,6 @@
-# silicon-box <img src="silicon-box.gif" alt="silicon-box demo" height="48">
+<img src="silicon-box.gif" alt="silicon-box demo" height="48">
+
+# silicon-box
 
 A small [ratatui](https://ratatui.rs) TUI that builds and manages QEMU VMs
 for running AI coding agents.

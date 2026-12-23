@@ -5,7 +5,7 @@ use std::{
 };
 
 use crate::{
-    app::{Editor, NetMode, DEFAULT_EXTRACT_COMMAND},
+    app::{DEFAULT_EXTRACT_COMMAND, Editor, NetMode},
     packages::PackageCheck,
     usb::UsbDevice,
 };

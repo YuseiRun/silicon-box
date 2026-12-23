@@ -1,17 +1,17 @@
 use ratatui::{
+    Frame,
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
         Block, BorderType, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph, Wrap,
     },
-    Frame,
 };
 
 use crate::{
     app::{
-        default_vm_dir, App, Editor, Job, NetMode, Step, SudoMode, UsbRuleAction, ACCOUNT_FIELDS,
-        DEFAULT_EXTRACT_COMMAND, DEFAULT_KEYS, INITIAL_DISK, INITIAL_RAM,
+        ACCOUNT_FIELDS, App, DEFAULT_EXTRACT_COMMAND, DEFAULT_KEYS, DiskVerdict, Editor,
+        INITIAL_DISK, INITIAL_RAM, Job, NetMode, Step, SudoMode, UsbRuleAction, default_vm_dir,
     },
     generate,
     input::{Mode, TextInput},
@@ -1522,6 +1522,54 @@ fn draw_disk_size(frame: &mut Frame, app: &App, area: Rect) {
             dim(),
         )),
     ];
+    if let Some(free) = app.free_disk_gib {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "This computer has {free} GiB free - up to {} GiB is recommended for the VM.",
+                app.recommended_disk().unwrap_or_default()
+            ),
+            dim(),
+        )));
+    }
+    match app.disk_verdict() {
+        Some(DiskVerdict::TooLarge) => {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "This VM does not fit on this computer - you will need to move to a new machine.",
+                Style::default().fg(theme::theme().error),
+            )));
+        }
+        Some(DiskVerdict::Tight) => {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "More than half of the free space: you won't be able to remove files using the TUI without that extra space.",
+                Style::default().fg(theme::theme().warning),
+            )));
+            if app.storage_confirm.is_some() {
+                lines.push(Line::from(vec![
+                    Span::raw("Use it anyway?  "),
+                    Span::styled("[y]", accent().add_modifier(Modifier::BOLD)),
+                    Span::raw(" yes   "),
+                    Span::styled("[n]", accent().add_modifier(Modifier::BOLD)),
+                    Span::raw(" no"),
+                ]));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "Press Enter to confirm going above half.",
+                    dim(),
+                )));
+            }
+        }
+        _ => {}
+    }
+    if let Some(left) = app.disk_left_gib() {
+        if left < 10 {
+            lines.push(Line::from(Span::styled(
+                format!("Less than 10 GiB ({left} GiB) will be left on this computer - consider freeing up space on the host machine."),
+                Style::default().fg(theme::theme().warning),
+            )));
+        }
+    }
     push_error(&mut lines, app);
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
@@ -2433,18 +2481,22 @@ fn draw_confirm_delete(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_confirm(frame: &mut Frame, app: &App, area: Rect) {
+    let disk = format!(
+        "{} GiB  ({})",
+        app.disk_gib.unwrap_or(10),
+        app.wizard_disk_name()
+    );
+    let disk = match (app.free_disk_gib, app.disk_gib) {
+        (Some(free), Some(gib)) if free.saturating_sub(gib) < 10 => {
+            format!("{disk} - less than 10 GiB will be left on the host")
+        }
+        _ => disk,
+    };
     let mut lines = vec![
         heading("Ready to build"),
         Line::from(""),
         recap_line("Folder", &app.wizard_vm_dir().display().to_string()),
-        recap_line(
-            "Disk",
-            &format!(
-                "{} GiB  ({})",
-                app.disk_gib.unwrap_or(10),
-                app.wizard_disk_name()
-            ),
-        ),
+        recap_line("Disk", &disk),
         recap_line("RAM", &format!("{} GiB", app.memory_gib.unwrap_or(4))),
         recap_line("Network", app.net_mode().label()),
     ];
@@ -2843,7 +2895,7 @@ mod tests {
         app::{App, InstallState, Job, Step},
         usb::UsbDevice,
     };
-    use ratatui::{backend::TestBackend, Terminal};
+    use ratatui::{Terminal, backend::TestBackend};
     use std::sync::mpsc;
 
     fn app_at(step: Step) -> App {
@@ -3088,6 +3140,37 @@ mod tests {
         app.git_config_warning = Some("Git config wasn't sent - use Inject to add it.".into());
         let text = render(&mut app);
         assert!(text.contains("use Inject"));
+
+        app.free_disk_gib = Some(20);
+        app.disk_gib = Some(15);
+        let text = render(&mut app);
+        assert!(text.contains("less than 10 GiB will be left"));
+    }
+
+    #[test]
+    fn disk_step_shows_free_space_and_warnings() {
+        let mut app = app_at(Step::DiskSize);
+        app.free_disk_gib = Some(27);
+        app.disk_input = "10".into();
+        let text = render(&mut app);
+        assert!(text.contains("27 GiB free"));
+        assert!(text.contains("up to 13 GiB is recommended"));
+
+        // tight: ask first
+        app.disk_input = "20".into();
+        let text = render(&mut app);
+        assert!(text.contains("More than half of the free space"));
+        assert!(text.contains("Press Enter to confirm"));
+        app.storage_confirm = Some(20);
+        let text = render(&mut app);
+        assert!(text.contains("Use it anyway?"));
+
+        // too large: blocked, plus the free-up-space advice
+        app.storage_confirm = None;
+        app.disk_input = "30".into();
+        let text = render(&mut app);
+        assert!(text.contains("does not fit"));
+        assert!(text.contains("freeing up space"));
     }
 
     #[test]

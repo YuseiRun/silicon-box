@@ -128,10 +128,13 @@ you to ask AI to do it at that path.
 
 1. **Profile** - Generic Default or a saved profile; the wizard is
    pre-filled from it (the last used one is pre-selected)
-2. **Disk size** (GiB, at least 6)
+2. **Disk size** (GiB, at least 6) - the suggested size is capped at half
+   of the free space (keeping 1 GiB for the host); going above that asks
+   first, a size larger than the free space is refused, and with less than
+   10 GiB left it suggests freeing up space on the host
 3. **RAM** (GiB, 1-128) - a suggested value never goes above half of this
    computer's RAM; above half it shows the profile's minimum and asks
-   before continuing
+   before continuing, and a VM can never take all of the host's RAM
 4. **Network access**: All / Internet only / Intranet only / None
 5. **USB passthrough**: y/n, then a checklist of the host USB devices
 6. **Account**: username, password, root password, auto login

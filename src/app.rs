@@ -270,6 +270,35 @@ pub struct ProfileConflict {
     pub seed: ProfileSeed,
 }
 
+/// What to do with a requested VM disk size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskVerdict {
+    Ok,
+    /// fits, but above the recommended half of the free space: ask first
+    Tight,
+    /// does not fit on this machine at all
+    TooLarge,
+}
+
+/// Highest disk size recommended for the free space: half of it,
+/// keeping 1 GiB for the host.
+pub fn recommended_disk_gib(available: u64) -> u64 {
+    available.saturating_sub(1) / 2
+}
+
+/// Judge a disk size against the free space. A VM is never allowed to
+/// take more than what is free; above half (minus 1 GiB) it is only a
+/// warning because the user may know what they are doing.
+pub fn disk_guard(available: u64, requested: u64) -> DiskVerdict {
+    if requested > available {
+        DiskVerdict::TooLarge
+    } else if requested.saturating_mul(2) > available.saturating_sub(1) {
+        DiskVerdict::Tight
+    } else {
+        DiskVerdict::Ok
+    }
+}
+
 /// Install stages, in order; the installer output is mapped onto these.
 pub const STAGES: [&str; 8] = [
     "Creating the disk image",
@@ -635,6 +664,10 @@ pub struct App {
     pub expand_input: String,
     pub disk_input: String,
     pub disk_gib: Option<u64>,
+    /// free space (GiB) on the VM folder's filesystem, when detected
+    pub free_disk_gib: Option<u64>,
+    /// disk size waiting for the "less than 1 GiB left" y/n answer
+    pub storage_confirm: Option<u64>,
     pub memory_input: String,
     pub memory_gib: Option<u64>,
     pub net_index: usize,
@@ -754,6 +787,7 @@ impl App {
             .map(|value| value == "1")
             .unwrap_or(false);
         let system_ram_gib = host::total_ram_gib();
+        let free_disk_gib = host::free_disk_gib(&vm_dir);
         let iso_dir = registry
             .as_ref()
             .and_then(|registry| registry.iso_dir())
@@ -824,6 +858,8 @@ impl App {
             expand_input: String::new(),
             disk_input,
             disk_gib: None,
+            free_disk_gib,
+            storage_confirm: None,
             memory_input,
             memory_gib: None,
             net_index: 1, // Internet only
@@ -1440,6 +1476,23 @@ impl App {
             .profile_value("extract_cmd_global")
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| DEFAULT_EXTRACT_COMMAND.to_string());
+        self.cap_disk_to_free_space();
+    }
+
+    fn refresh_free_disk(&mut self) {
+        self.free_disk_gib = host::free_disk_gib(&self.vm_dir);
+    }
+
+    /// Keep the suggested disk size under half of the free space.
+    fn cap_disk_to_free_space(&mut self) {
+        let Some(available) = self.free_disk_gib else {
+            return;
+        };
+        if let Ok(gib) = self.disk_input.parse::<u64>() {
+            if disk_guard(available, gib) != DiskVerdict::Ok {
+                self.disk_input = recommended_disk_gib(available).to_string();
+            }
+        }
     }
 
     /// Disk and RAM the wizard starts with: the chosen profile's values,
@@ -1532,6 +1585,37 @@ impl App {
     /// Whether this much RAM would take more than half of the host.
     pub fn ram_above_half(&self, gib: u64) -> bool {
         self.half_ram().is_some_and(|half| gib > half)
+    }
+
+    /// Whether this much RAM would leave the host without usable memory.
+    pub fn ram_exceeds_host(&self, gib: u64) -> bool {
+        self.system_ram_gib.is_some_and(|total| gib >= total)
+    }
+
+    fn ram_too_large_message(&self, gib: u64) -> String {
+        format!(
+            "This VM needs {gib} GiB of RAM but this computer has {} GiB - you will need to move to a new machine for this configuration.",
+            self.system_ram_gib.unwrap_or_default()
+        )
+    }
+
+    /// What the free space says about the current disk input.
+    pub fn disk_verdict(&self) -> Option<DiskVerdict> {
+        let available = self.free_disk_gib?;
+        let gib = self.disk_input.parse::<u64>().ok()?;
+        Some(disk_guard(available, gib))
+    }
+
+    /// Free space that would be left after the current disk input.
+    pub fn disk_left_gib(&self) -> Option<u64> {
+        let available = self.free_disk_gib?;
+        let gib = self.disk_input.parse::<u64>().ok()?;
+        Some(available.saturating_sub(gib))
+    }
+
+    /// Highest disk size recommended for the free space.
+    pub fn recommended_disk(&self) -> Option<u64> {
+        self.free_disk_gib.map(recommended_disk_gib)
     }
 
     fn reset_defaults(&mut self) {
@@ -1689,6 +1773,7 @@ impl App {
 
     fn start_new_vm(&mut self) {
         self.error = None;
+        self.refresh_free_disk();
         if self.profiles.is_empty() {
             self.wizard_profile = None;
             self.apply_profile_to_wizard();
@@ -3177,7 +3262,9 @@ impl App {
                 }
                 KeyCode::Enter => match self.memory_input.parse::<u64>() {
                     Ok(gib) if (1..=128).contains(&gib) => {
-                        if self.ram_above_half(gib) {
+                        if self.ram_exceeds_host(gib) {
+                            self.error = Some(self.ram_too_large_message(gib));
+                        } else if self.ram_above_half(gib) {
                             self.ram_confirm = Some(gib);
                             self.error = None;
                         } else {
@@ -3292,7 +3379,9 @@ impl App {
                 }
                 KeyCode::Enter => match self.memory_input.parse::<u64>() {
                     Ok(gib) if (1..=128).contains(&gib) => {
-                        if self.ram_above_half(gib) {
+                        if self.ram_exceeds_host(gib) {
+                            self.error = Some(self.ram_too_large_message(gib));
+                        } else if self.ram_above_half(gib) {
                             self.ram_confirm = Some(gib);
                             self.error = None;
                         } else {
@@ -3474,24 +3563,51 @@ impl App {
             },
 
             Step::DiskSize => match code {
+                KeyCode::Char('y') | KeyCode::Char('Y') if self.storage_confirm.is_some() => {
+                    self.disk_gib = self.storage_confirm.take();
+                    self.ram_confirm = None;
+                    self.error = None;
+                    self.step = Step::RamSize;
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') if self.storage_confirm.is_some() => {
+                    self.storage_confirm = None;
+                    self.error = None;
+                }
                 KeyCode::Char('u') if ctrl => {
                     self.disk_input.clear();
+                    self.storage_confirm = None;
                     self.error = None;
                 }
                 KeyCode::Char(c) if c.is_ascii_digit() => {
                     self.disk_input.push(c);
+                    self.storage_confirm = None;
                     self.error = None;
                 }
                 KeyCode::Backspace => {
                     self.disk_input.pop();
+                    self.storage_confirm = None;
                     self.error = None;
                 }
                 KeyCode::Enter => match self.disk_input.parse::<u64>() {
                     Ok(gib) if gib >= 6 => {
-                        self.disk_gib = Some(gib);
-                        self.ram_confirm = None;
-                        self.error = None;
-                        self.step = Step::RamSize;
+                        match self.free_disk_gib.map(|free| disk_guard(free, gib)) {
+                            Some(DiskVerdict::TooLarge) => {
+                                self.error = Some(format!(
+                                    "This VM needs {gib} GiB but only {} GiB are free - you will need to move to a new machine for this configuration.",
+                                    self.free_disk_gib.unwrap_or_default()
+                                ));
+                            }
+                            Some(DiskVerdict::Tight) => {
+                                self.storage_confirm = Some(gib);
+                                self.error = None;
+                            }
+                            _ => {
+                                self.disk_gib = Some(gib);
+                                self.ram_confirm = None;
+                                self.error = None;
+                                self.step = Step::RamSize;
+                            }
+                        }
                     }
                     _ => {
                         self.error =
@@ -3499,11 +3615,15 @@ impl App {
                     }
                 },
                 KeyCode::Esc | KeyCode::Char('h') => {
-                    self.step = if self.profiles.is_empty() {
-                        Step::Start
+                    if self.storage_confirm.is_some() {
+                        self.storage_confirm = None;
                     } else {
-                        Step::ProfileSelect
-                    };
+                        self.step = if self.profiles.is_empty() {
+                            Step::Start
+                        } else {
+                            Step::ProfileSelect
+                        };
+                    }
                 }
                 _ => {}
             },
@@ -4633,6 +4753,8 @@ mod tests {
 
         let mut app = App::with_registry(vec![], Some(registry));
         app.start_new_vm();
+        // plenty of free space: the profile's 30 GiB disk is not capped
+        app.free_disk_gib = Some(64);
         assert_eq!(app.step, Step::ProfileSelect);
         let index = app
             .profiles
@@ -4696,6 +4818,7 @@ mod tests {
         let mut app = App::with_registry(vec![], Some(registry));
         app.system_ram_gib = Some(64);
         app.start_new_vm();
+        app.free_disk_gib = Some(64);
 
         // default is min: even the recommended profile pre-fills min stats
         let recommended = app
@@ -4743,6 +4866,7 @@ mod tests {
         app.system_ram_gib = Some(12); // half = 6
         app.stats_mode = profiles::Variant::Recommended;
         app.start_new_vm();
+        app.free_disk_gib = Some(64);
         let recommended = app
             .profiles
             .iter()
@@ -4790,6 +4914,88 @@ mod tests {
         app.handle_key(key(KeyCode::Char('y')));
         assert_eq!(app.memory_gib, Some(6));
         assert_eq!(app.step, Step::Network);
+        drop(app);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn disk_guard_keeps_a_margin() {
+        assert_eq!(recommended_disk_gib(27), 13);
+        assert_eq!(recommended_disk_gib(10), 4);
+        assert_eq!(recommended_disk_gib(0), 0);
+        assert_eq!(disk_guard(27, 10), DiskVerdict::Ok);
+        assert_eq!(disk_guard(27, 14), DiskVerdict::Tight);
+        assert_eq!(disk_guard(10, 10), DiskVerdict::Tight);
+        assert_eq!(disk_guard(10, 11), DiskVerdict::TooLarge);
+    }
+
+    #[test]
+    fn the_disk_prefill_is_capped_to_the_free_space() {
+        let (registry, path) = temp_registry("disk-cap");
+        let mut app = App::with_registry(vec![], Some(registry));
+        app.free_disk_gib = Some(27);
+        app.disk_input = "30".into();
+        app.cap_disk_to_free_space();
+        assert_eq!(app.disk_input, "13");
+
+        // a value that fits keeps its size
+        app.free_disk_gib = Some(64);
+        app.disk_input = "30".into();
+        app.cap_disk_to_free_space();
+        assert_eq!(app.disk_input, "30");
+        drop(app);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_disk_above_the_free_space_is_refused() {
+        let (registry, path) = temp_registry("disk-block");
+        let mut app = App::with_registry(vec![], Some(registry));
+        app.free_disk_gib = Some(8);
+        app.step = Step::DiskSize;
+        app.disk_input = "10".into();
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.step, Step::DiskSize);
+        assert_eq!(app.disk_gib, None);
+        assert!(app.error.as_deref().unwrap().contains("new machine"));
+        drop(app);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_tight_disk_asks_first() {
+        let (registry, path) = temp_registry("disk-tight");
+        let mut app = App::with_registry(vec![], Some(registry));
+        app.free_disk_gib = Some(20);
+        app.step = Step::DiskSize;
+        app.disk_input = "15".into();
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.storage_confirm, Some(15));
+        assert_eq!(app.step, Step::DiskSize);
+
+        app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(app.storage_confirm, None);
+
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(app.disk_gib, Some(15));
+        assert_eq!(app.step, Step::RamSize);
+        drop(app);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn ram_larger_than_the_host_is_refused() {
+        let (registry, path) = temp_registry("ram-block");
+        let mut app = App::with_registry(vec![], Some(registry));
+        app.system_ram_gib = Some(8);
+        app.step = Step::RamSize;
+        app.memory_input = "8".into();
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.step, Step::RamSize);
+        assert_eq!(app.memory_gib, None);
+        assert_eq!(app.ram_confirm, None);
+        assert!(app.error.as_deref().unwrap().contains("new machine"));
         drop(app);
         std::fs::remove_file(&path).unwrap();
     }
@@ -4859,11 +5065,12 @@ mod tests {
         assert_eq!(app.step, Step::GuiAsk);
         assert!(!app.git_import_config);
         assert_eq!(app.git_config, None);
-        assert!(app
-            .git_config_warning
-            .as_deref()
-            .unwrap()
-            .contains("use Inject"));
+        assert!(
+            app.git_config_warning
+                .as_deref()
+                .unwrap()
+                .contains("use Inject")
+        );
 
         // SAFETY: as above; the test is done reading the variable.
         unsafe { std::env::remove_var("GIT_CONFIG_GLOBAL") };
@@ -5317,11 +5524,12 @@ mod tests {
         app.handle_key(key(KeyCode::Char('n')));
         assert!(old.exists());
         assert!(app.iso_removal_prompt.is_none());
-        assert!(app
-            .notice
-            .as_ref()
-            .unwrap()
-            .contains("will not be used again"));
+        assert!(
+            app.notice
+                .as_ref()
+                .unwrap()
+                .contains("will not be used again")
+        );
 
         // y deletes it
         let old2 = dir.join("archlinux-x86_64.iso.old-2026.12.23");

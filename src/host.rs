@@ -28,6 +28,50 @@ pub fn total_ram_gib() -> Option<u64> {
     }
 }
 
+/// Free space in GiB on the filesystem holding `path`, or `None` when it
+/// cannot be detected (walks up to the nearest existing ancestor).
+pub fn free_disk_gib(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let path = existing_ancestor(path);
+        let out = std::process::Command::new("df")
+            .arg("-kP")
+            .arg(path)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        parse_df(&String::from_utf8_lossy(&out.stdout))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Nearest existing ancestor of `path` (`. ` when nothing matches).
+fn existing_ancestor(path: &Path) -> &Path {
+    let mut current = path;
+    while !current.exists() {
+        match current.parent() {
+            Some(parent) => current = parent,
+            None => return Path::new("."),
+        }
+    }
+    current
+}
+
+/// Available space in GiB from `df -kP` output (rounded down: never
+/// overestimate the free space).
+fn parse_df(text: &str) -> Option<u64> {
+    let line = text.lines().rev().find(|line| !line.trim().is_empty())?;
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    let available_kb = fields.get(3)?.parse::<u64>().ok()?;
+    Some(available_kb / (1024 * 1024))
+}
+
 /// Half of the host RAM: the most a VM gets without asking first.
 pub fn ram_limit_gib(total: u64) -> u64 {
     total / 2
@@ -106,6 +150,28 @@ mod tests {
         assert_eq!(ram_limit_gib(16), 8);
         assert_eq!(ram_limit_gib(12), 6);
         assert_eq!(ram_limit_gib(7), 3);
+    }
+
+    #[test]
+    fn parses_df_available_space() {
+        let df = "Filesystem     1024-blocks     Used Available Capacity Mounted on\n/dev/mapper/root 122918912 93690908  27457700      78% /home\n";
+        assert_eq!(parse_df(df), Some(26));
+        assert_eq!(parse_df(""), None);
+        assert_eq!(
+            parse_df("Filesystem 1K-blocks Used Available\nnonsense\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn walks_up_to_an_existing_folder() {
+        let missing = Path::new("/definitely/not/here");
+        assert_eq!(existing_ancestor(missing), Path::new("/"));
+        let dir = std::env::temp_dir();
+        assert_eq!(
+            existing_ancestor(&dir.join("silicon-box-does-not-exist")),
+            dir
+        );
     }
 
     #[test]

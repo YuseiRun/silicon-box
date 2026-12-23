@@ -2,9 +2,8 @@ name: CI
 
 # Runs on every pull request into main, every push to main, and on demand from
 # the Actions tab (Run workflow).
-# Enable branch protection for main and require the "Test" and "Build" checks
-# so a merge cannot happen while they are failing. The coverage job below is
-# disabled for now - uncomment it and add its check when it is re-enabled.
+# Enable branch protection for main and require the "Test", "Coverage (>= 85%)"
+# and "Build" checks so a merge cannot happen while they are failing.
 
 on:
   pull_request:
@@ -42,33 +41,32 @@ jobs:
       - name: cargo test
         run: cargo test --all-targets --locked
 
-  # Coverage gate - disabled for now, re-enable by uncommenting this job.
-  # coverage:
-  #   name: Coverage (>= 85%)
-  #   runs-on: ubuntu-latest
-  #   steps:
-  #     - uses: actions/checkout@v4
-  #     - uses: dtolnay/rust-toolchain@stable
-  #       with:
-  #         components: llvm-tools-preview
-  #     - uses: actions/cache@v4
-  #       with:
-  #         path: |
-  #           ~/.cargo/registry
-  #           ~/.cargo/git
-  #           target
-  #         key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-  #         restore-keys: ${{ runner.os }}-cargo-
-  #     - uses: taiki-e/install-action@cargo-llvm-cov
-  #     - name: cargo llvm-cov (fails below 85% line coverage)
-  #       run: cargo llvm-cov --all-targets --locked --fail-under-lines 85 --lcov --output-path lcov.info
-  #     - name: Upload coverage report
-  #       if: always()
-  #       uses: actions/upload-artifact@v4
-  #       with:
-  #         name: coverage-lcov
-  #         path: lcov.info
-  #         if-no-files-found: ignore
+  coverage:
+    name: Coverage (>= 85%)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - name: cargo llvm-cov (fails below 85% line coverage)
+        run: cargo llvm-cov --all-targets --locked --fail-under-lines 85 --lcov --output-path lcov.info
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-lcov
+          path: lcov.info
+          if-no-files-found: ignore
 
   build:
     name: Build (${{ matrix.os }})

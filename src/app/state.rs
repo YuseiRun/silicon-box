@@ -1,6 +1,6 @@
 //! Shared types, constants and the installer job state.
 
-use crate::{input::TextInput, packages};
+use crate::{input::TextInput, packages, platform};
 use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -419,7 +419,14 @@ impl InstallState {
         let worker_pid = pid.clone();
 
         thread::spawn(move || {
-            let mut command = Command::new("bash");
+            let Some(bash) = platform::bash() else {
+                let _ = tx.send(InstallMsg::Done(Err(
+                    "bash not found - install Git for Windows (https://git-scm.com) to run the VM scripts"
+                        .into(),
+                )));
+                return;
+            };
+            let mut command = Command::new(bash);
             command
                 .arg("-c")
                 .arg(format!("exec bash {} 2>&1", job.script()))

@@ -1686,10 +1686,12 @@ fn draw_usb_ask(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_usb_list(frame: &mut Frame, app: &App, area: Rect, title: &str) {
     if app.usb_devices.is_empty() {
-        frame.render_widget(
-            Paragraph::new("No USB devices detected on this host."),
-            area,
-        );
+        let message = if crate::platform::usb_supported() {
+            "No USB devices detected on this host."
+        } else {
+            "USB passthrough is only supported on Linux."
+        };
+        frame.render_widget(Paragraph::new(message), area);
         return;
     }
 

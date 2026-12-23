@@ -303,13 +303,9 @@ impl Registry {
 }
 
 pub fn default_path() -> PathBuf {
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("share"))
-        })
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("silicon-box").join("registry.db")
+    crate::platform::data_dir()
+        .join("silicon-box")
+        .join("registry.db")
 }
 
 #[cfg(test)]

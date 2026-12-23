@@ -35,8 +35,8 @@ Or use the platform build scripts, which put the binary in `dist/`:
 | Windows  | `build-scripts/build-windows-full.ps1` (needs QEMU for Windows on PATH) |
 
 The TUI builds everywhere, but USB device discovery reads Linux sysfs
-(`/sys/bus/usb/devices`), so the USB checklist is empty on macOS and
-Windows.
+(`/sys/bus/usb/devices`) and the udev rule only exists on Linux, so USB
+passthrough is Linux-only.
 
 ## Requirements
 
@@ -46,15 +46,21 @@ Building:
 Running / creating VMs:
 - QEMU: `qemu-system-x86_64` and `qemu-img`
 - `bsdtar` (libarchive), `curl`, `bash`, coreutils
-- KVM (`/dev/kvm`) with virtualization enabled for usable speed
-- The Arch ISO (downloaded once into `~/.local/share/silicon-box/`) and roughly 15 GB free disk
-- Linux for USB device discovery (reads sysfs); the TUI itself builds on macOS and Windows too
+- On Windows: Git Bash (Git for Windows) - the generated VM scripts are bash
+- A hardware accelerator for usable speed: KVM (`/dev/kvm`) on Linux, HVF on
+  Intel Macs (Apple Silicon falls back to slow TCG emulation), WHPX (Windows
+  Hypervisor Platform) on Windows - TCG works everywhere but is slow
+- The Arch ISO (downloaded once into the platform data folder -
+  `~/.local/share/silicon-box/` on Linux, `~/Library/Application Support/silicon-box/`
+  on macOS, `%LOCALAPPDATA%\silicon-box\` on Windows) and roughly 15 GB free disk
+- USB passthrough needs Linux (sysfs discovery + udev)
 
 Do **not** run silicon-box as root (`sudo ./silicon-box`). It only needs root
 for one thing - installing the udev rule for USB passthrough - and the TUI
 asks for the sudo password when it does that. Running the whole app as root
 makes the VM folders, launch scripts, `usb.rules` and the registry
-(`~/.local/share/silicon-box/registry.db`) root-owned, so later runs as your
+(`~/.local/share/silicon-box/registry.db` on Linux; the platform data folder
+elsewhere) root-owned, so later runs as your
 user can no longer edit or delete them; with sudo's default `HOME=/root` it
 would also use `/root/.local/share/silicon-box` instead of your own registry
 and ISO folder.
@@ -65,7 +71,8 @@ No Python is required.
 
 - **New** - create a new VM (`vm.qcow2` in the current folder).
 - **List** - VMs are tracked in a registry
-  (`~/.local/share/silicon-box/registry.db`, SQLite) with their name and
+  (`~/.local/share/silicon-box/registry.db` on Linux; the platform data folder
+  elsewhere, SQLite) with their name and
   location. Missing images are shown in red and can be removed from the
   list (this never deletes the image). At the bottom you can import an
   existing `.qcow2`. Selecting a VM opens **Edit** / **Extract**.

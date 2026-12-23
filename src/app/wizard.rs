@@ -593,7 +593,11 @@ impl App {
         match code {
             KeyCode::Char('y') | KeyCode::Char('Y') => {
                 if self.usb_devices.is_empty() {
-                    self.error = Some("No USB devices detected on this host.".into());
+                    self.error = Some(if crate::platform::usb_supported() {
+                        "No USB devices detected on this host.".into()
+                    } else {
+                        "USB passthrough is only supported on Linux.".into()
+                    });
                 } else {
                     self.want_usb = true;
                     self.error = None;

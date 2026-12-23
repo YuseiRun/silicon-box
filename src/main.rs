@@ -24,6 +24,7 @@ mod generate;
 mod host;
 mod input;
 mod packages;
+mod platform;
 mod profiles;
 mod registry;
 mod theme;
@@ -86,7 +87,13 @@ fn run<B: ratatui::backend::Backend>(
             )?;
             terminal.show_cursor()?;
 
-            let status = std::process::Command::new("bash").arg(&script).status();
+            let status = match platform::bash() {
+                Some(bash) => std::process::Command::new(bash).arg(&script).status(),
+                None => Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "bash not found - install Git for Windows (https://git-scm.com) to run the VM scripts",
+                )),
+            };
 
             // sanitize whatever the VM left behind, then drop pending input
             execute!(io::stdout(), Print(TERMINAL_RESET))?;

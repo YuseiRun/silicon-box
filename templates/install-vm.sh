@@ -5,6 +5,7 @@
 # Downloads @ISO_NAME@ into this directory if it is not there yet.
 set -euo pipefail
 cd "$(dirname "$0")"
+@TAR_SETUP@
 
 DISK=@DISK@
 DISK_SIZE=@DISK_SIZE@
@@ -28,7 +29,7 @@ if ! ISO=$(find_iso); then
     ISO="$ISO_DIR/$ISO_NAME"
 fi
 
-for bin in qemu-system-x86_64 qemu-img bsdtar curl; do
+for bin in qemu-system-x86_64 qemu-img "$TAR" curl; do
     command -v "$bin" >/dev/null || { echo "missing required tool: $bin"; exit 1; }
 done
 
@@ -39,7 +40,7 @@ if [ -e "$DISK" ]; then
 fi
 echo ">> creating $DISK ($DISK_SIZE)"
 qemu-img create -f qcow2 "$DISK" "$DISK_SIZE"
-WORK=$(mktemp -d -t @VM_NAME@-install.XXXXXX)
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/@VM_NAME@-install.XXXXXX")
 QPID=""
 cleanup() {
     [ -n "$QPID" ] && kill "$QPID" 2>/dev/null || true
@@ -48,13 +49,13 @@ cleanup() {
 trap cleanup EXIT
 
 echo ">> extracting kernel and initrd"
-bsdtar -xf "$ISO" -C "$WORK" \
+"$TAR" -xf "$ISO" -C "$WORK" \
     arch/boot/x86_64/vmlinuz-linux \
     arch/boot/x86_64/initramfs-linux.img
 KERNEL="$WORK/arch/boot/x86_64/vmlinuz-linux"
 INITRD="$WORK/arch/boot/x86_64/initramfs-linux.img"
 
-UUID=$(bsdtar -xOf "$ISO" loader/entries/01-archiso-linux.conf \
+UUID=$("$TAR" -xOf "$ISO" loader/entries/01-archiso-linux.conf \
     | grep -oE 'archisosearchuuid=[^ ]+' | cut -d= -f2)
 [ -n "$UUID" ] || { echo "could not determine the ISO uuid"; exit 1; }
 
@@ -62,17 +63,16 @@ cat > "$WORK/setup.sh" <<'SILICONBOX_GUEST_EOF'
 @GUEST_SETUP@
 SILICONBOX_GUEST_EOF
 
-cat > "$WORK/drive.sh" <<'SILICONBOX_DRIVER_EOF'
+cat > "$WORK/@DRIVER_NAME@" <<'SILICONBOX_DRIVER_EOF'
 @DRIVER@
 SILICONBOX_DRIVER_EOF
 
 echo ">> booting the installer VM (this takes a few minutes)"
-rm -f "$WORK/serial.in" "$WORK/serial.out"
-mkfifo "$WORK/serial.in" "$WORK/serial.out"
+@PATH_FIX@
+@SERIAL_SETUP@
 qemu-system-x86_64 \
   -name @VM_NAME@-install \
-  -enable-kvm \
-  -cpu host \
+  @ACCEL@ \
   -m 4096 \
   -smp 4 \
   -drive file="$DISK",format=qcow2,if=virtio \
@@ -85,10 +85,10 @@ qemu-system-x86_64 \
   -display none \
   -monitor none \
   -fw_cfg name=opt/siliconbox/guest,file=$WORK/setup.sh \
-  -serial pipe:$WORK/serial &
+  @SERIAL_ARGS@ &
 QPID=$!
 
-bash "$WORK/drive.sh" "$WORK/serial.in" "$WORK/serial.out"
+@DRIVER_RUN@
 wait "$QPID" || true
 
 echo

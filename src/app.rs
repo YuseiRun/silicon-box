@@ -613,33 +613,12 @@ impl App {
 
 /// Where new VMs are stored by default (per platform).
 pub fn default_vm_dir() -> PathBuf {
-    #[cfg(target_os = "macos")]
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home)
-            .join("Library")
-            .join("Application Support")
-            .join("silicon-box")
-            .join("vms");
-    }
-    #[cfg(target_os = "windows")]
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        return PathBuf::from(appdata).join("silicon-box").join("vms");
-    }
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("share"))
-        })
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("silicon-box").join("vms")
+    crate::platform::data_dir().join("silicon-box").join("vms")
 }
 
 /// The user's home folder, when the platform tells us.
 pub fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .filter(|home| !home.as_os_str().is_empty())
+    crate::platform::home()
 }
 
 /// Where extracted files go by default: the user's home folder.

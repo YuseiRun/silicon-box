@@ -8,9 +8,11 @@ SERIAL_OUT=${2:?usage: drive.sh serial.in serial.out}
 FW_PATH=/sys/firmware/qemu_fw_cfg/by_name/opt/siliconbox/guest/raw
 
 # The caller creates the FIFOs before starting QEMU
-for _ in $(seq 1 150); do
+n=0
+while [ "$n" -lt 150 ]; do
     [ -p "$SERIAL_IN" ] && [ -p "$SERIAL_OUT" ] && break
     sleep 0.2
+    n=$((n + 1))
 done
 [ -p "$SERIAL_IN" ] || { echo '!! serial pipe was not created'; exit 1; }
 

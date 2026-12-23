@@ -9,12 +9,10 @@ pub(super) fn absolute_path(raw: &str, base: &Path) -> Option<PathBuf> {
         return None;
     }
     let expanded = if raw == "~" {
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(raw))
+        crate::platform::home().unwrap_or_else(|| PathBuf::from(raw))
     } else if let Some(rest) = raw.strip_prefix("~/") {
-        std::env::var_os("HOME")
-            .map(|home| PathBuf::from(home).join(rest))
+        crate::platform::home()
+            .map(|home| home.join(rest))
             .unwrap_or_else(|| PathBuf::from(raw))
     } else {
         PathBuf::from(raw)
@@ -70,8 +68,8 @@ pub(super) fn host_completions(input: &str, base: &Path) -> Vec<String> {
     // expand ~ the same way the path inputs do
     let expanded;
     let input = if input == "~" || input.starts_with("~/") {
-        expanded = match std::env::var_os("HOME") {
-            Some(home) => format!("{}{}", PathBuf::from(home).display(), &input[1..]),
+        expanded = match crate::platform::home() {
+            Some(home) => format!("{}{}", home.display(), &input[1..]),
             None => input.to_string(),
         };
         expanded.as_str()
@@ -212,7 +210,7 @@ mod tests {
     fn absolute_paths_expand_tilde_and_resolve_against_base() {
         assert_eq!(absolute_path("   ", Path::new("/")), None);
 
-        let home = std::env::var_os("HOME").unwrap();
+        let home = crate::platform::home().unwrap();
         assert_eq!(
             absolute_path("~", Path::new("/")),
             Some(PathBuf::from(&home))
@@ -277,7 +275,7 @@ mod tests {
         assert_eq!(found.len(), 2);
 
         // ~ expands to HOME
-        let home = std::env::var_os("HOME").unwrap();
+        let home = crate::platform::home().unwrap();
         let found = host_completions("~", Path::new("/"));
         assert!(found.iter().all(|entry| entry.starts_with(
             PathBuf::from(&home).display().to_string().as_str()

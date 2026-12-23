@@ -7,6 +7,7 @@ use std::{
 use crate::{
     app::{DEFAULT_EXTRACT_COMMAND, Editor, NetMode},
     packages::PackageCheck,
+    platform,
     usb::UsbDevice,
 };
 
@@ -34,7 +35,87 @@ const EXTRACT_GUEST_TEMPLATE: &str = include_str!("../templates/extract-guest.sh
 const INJECT_TEMPLATE: &str = include_str!("../templates/inject-vm.sh");
 const INJECT_GUEST_TEMPLATE: &str = include_str!("../templates/inject-guest.sh");
 const DRIVER_TEMPLATE: &str = include_str!("../templates/drive.sh");
+const DRIVER_PS_TEMPLATE: &str = include_str!("../templates/drive.ps1");
 const UPDATE_ISO_TEMPLATE: &str = include_str!("../templates/update-iso.sh");
+
+/// The serial console pieces of the appliance scripts, per host OS.
+///
+/// On POSIX the console is a pair of FIFOs (`-serial pipe:`); on Windows
+/// QEMU creates one duplex named pipe and the driver is a PowerShell
+/// script (the templates are still bash, run through Git Bash).
+struct Serial {
+    /// defines the pipe name / creates the FIFOs
+    setup: &'static str,
+    /// the QEMU option that connects the guest serial port
+    qemu_args: String,
+    /// file name of the driver written next to the guest script
+    driver_name: &'static str,
+    /// the driver source
+    driver: &'static str,
+    /// how the script runs the driver
+    driver_run: String,
+}
+
+fn serial(os: platform::HostOs) -> Serial {
+    match os {
+        platform::HostOs::Windows => Serial {
+            setup: "",
+            qemu_args: "-chardev pipe,id=serial0,path=$SERIAL_NAME -serial chardev:serial0"
+                .to_string(),
+            driver_name: "drive.ps1",
+            driver: DRIVER_PS_TEMPLATE,
+            driver_run: "powershell -NoProfile -ExecutionPolicy Bypass -File \"$WORK/drive.ps1\" \"$SERIAL_NAME\"".to_string(),
+        },
+        _ => Serial {
+            setup: "rm -f \"$WORK/serial.in\" \"$WORK/serial.out\"\nmkfifo \"$WORK/serial.in\" \"$WORK/serial.out\"",
+            qemu_args: "-serial pipe:$WORK/serial".to_string(),
+            driver_name: "drive.sh",
+            driver: DRIVER_TEMPLATE,
+            driver_run: "bash \"$WORK/drive.sh\" \"$WORK/serial.in\" \"$WORK/serial.out\""
+                .to_string(),
+        },
+    }
+}
+
+/// Path fix for QEMU on Windows: Git Bash paths (`/tmp/...`) mean nothing
+/// to qemu.exe, while a mixed-mode path (`C:/...`) works for both.
+fn native_paths(os: platform::HostOs) -> &'static str {
+    if os == platform::HostOs::Windows {
+        "if command -v cygpath >/dev/null 2>&1; then\n\
+         \x20   WORK=$(cygpath -m \"$WORK\")\n\
+         \x20   if [ -n \"${DEST:-}\" ]; then DEST=$(cygpath -m \"$DEST\"); fi\n\
+         \x20   if [ -n \"${DEST_QEMU:-}\" ]; then DEST_QEMU=$(cygpath -m \"$DEST_QEMU\"); fi\n\
+         fi\n\
+         SERIAL_NAME=\"siliconbox-serial-$$\""
+    } else {
+        ""
+    }
+}
+
+/// The Arch ISO is read with libarchive's bsdtar; Windows ships it as
+/// `tar.exe` (Git Bash's own `tar` is GNU tar, which cannot read ISOs).
+const TAR_SETUP: &str = r#"TAR=bsdtar
+if ! command -v "$TAR" >/dev/null 2>&1; then
+    if [ -x /c/Windows/System32/tar.exe ]; then
+        TAR=/c/Windows/System32/tar.exe
+    else
+        TAR=tar
+    fi
+fi"#;
+
+/// Replace every serial placeholder in a template.
+fn fill_serial(mut script: String, os: platform::HostOs) -> String {
+    let serial = serial(os);
+    script = script
+        .replace("@TAR_SETUP@", TAR_SETUP)
+        .replace("@SERIAL_SETUP@", serial.setup)
+        .replace("@SERIAL_ARGS@", &serial.qemu_args)
+        .replace("@DRIVER_NAME@", serial.driver_name)
+        .replace("@DRIVER_RUN@", &serial.driver_run)
+        .replace("@PATH_FIX@", native_paths(os))
+        .replace("@DRIVER@", serial.driver.trim_end());
+    script
+}
 
 const INTERNET_ONLY_RULES: &str = r##"#!/usr/sbin/nft -f
 # Internet-only egress: drop all private/LAN destinations, keep WAN
@@ -211,8 +292,9 @@ sudo -u {user} -H /home/{user}/.opencode/bin/opencode --version
         .replace("@ISO_NAME@", ISO_NAME)
         .replace("@ISO_URL@", ISO_URL)
         .replace("@ISO_DIR@", &iso_dir_literal(&options.iso_dir))
-        .replace("@GUEST_SETUP@", &guest)
-        .replace("@DRIVER@", DRIVER_TEMPLATE.trim_end());
+        .replace("@ACCEL@", &platform::accel_line())
+        .replace("@GUEST_SETUP@", &guest);
+    let install = fill_serial(install, platform::os());
 
     // ---- write -----------------------------------------------------------
     let mut written = Vec::new();
@@ -242,14 +324,11 @@ fn disk_stem(disk: &str) -> &str {
 }
 
 fn run_qemu_lines(net: NetMode, usbs: &[&UsbDevice], disk: &str, memory_gib: u64) -> Vec<String> {
-    let mut lines = vec![
-        format!("-name {}", disk_stem(disk)),
-        "-enable-kvm".to_string(),
-        "-cpu host".to_string(),
-        format!("-m {memory_gib}G"),
-        "-smp 4".to_string(),
-        format!("-drive file={disk},format=qcow2,if=virtio"),
-    ];
+    let mut lines = vec![format!("-name {}", disk_stem(disk))];
+    lines.extend(platform::accel_args_now().into_iter().map(str::to_string));
+    lines.push(format!("-m {memory_gib}G"));
+    lines.push("-smp 4".to_string());
+    lines.push(format!("-drive file={disk},format=qcow2,if=virtio"));
     if net.needs_network() {
         lines.push("-netdev user,id=net0,ipv6=off".into());
         lines.push("-device virtio-net-pci,netdev=net0".into());
@@ -630,8 +709,9 @@ pub fn generate_edit_net(
         .replace("@ISO_NAME@", ISO_NAME)
         .replace("@ISO_URL@", ISO_URL)
         .replace("@ISO_DIR@", &iso_dir_literal(iso_dir))
-        .replace("@GUEST_EDIT_NET@", &guest)
-        .replace("@DRIVER@", DRIVER_TEMPLATE.trim_end());
+        .replace("@ACCEL@", &platform::accel_line())
+        .replace("@GUEST_EDIT_NET@", &guest);
+    let script = fill_serial(script, platform::os());
 
     let path = out.join("edit-net-vm.sh");
     fs::write(&path, script)?;
@@ -677,11 +757,12 @@ fi"####
         .replace("@ISO_NAME@", ISO_NAME)
         .replace("@ISO_URL@", ISO_URL)
         .replace("@ISO_DIR@", &iso_dir_literal(iso_dir))
+        .replace("@ACCEL@", &platform::accel_line())
         .replace("@DEST@", &shell_quote(&dest.display().to_string()))
         .replace("@GUEST_EXTRACT@", guest.trim_end())
-        .replace("@DRIVER@", DRIVER_TEMPLATE.trim_end())
         // fills IMAGE_NAME in the guest as well
         .replace("@DISK@", disk);
+    let script = fill_serial(script, platform::os());
 
     let file = out.join("extract-vm.sh");
     fs::write(&file, script)?;
@@ -741,10 +822,11 @@ pub fn generate_inject(
         .replace("@ISO_NAME@", ISO_NAME)
         .replace("@ISO_URL@", ISO_URL)
         .replace("@ISO_DIR@", &iso_dir_literal(iso_dir))
+        .replace("@ACCEL@", &platform::accel_line())
         .replace("@VIRTFS@", virtfs.trim_end())
         .replace("@GUEST_INJECT@", guest.trim_end())
-        .replace("@DRIVER@", DRIVER_TEMPLATE.trim_end())
         .replace("@DISK@", disk);
+    let script = fill_serial(script, platform::os());
 
     let file = out.join("inject-vm.sh");
     fs::write(&file, script)?;
@@ -774,13 +856,7 @@ fn iso_dir_literal(dir: &Path) -> String {
 
 /// Where the ISO lives when the ISO folder setting is empty.
 pub fn default_iso_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("share"))
-        })
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("silicon-box")
+    crate::platform::data_dir().join("silicon-box")
 }
 
 /// Parse the build date out of an archiso UUID such as
@@ -808,13 +884,19 @@ pub fn iso_date_from_uuid(uuid: &str) -> Option<String> {
 /// Build date of the local ISO, read from the archiso UUID embedded in its
 /// boot config (falls back to the volume label for very old ISOs).
 pub fn iso_build_date(path: &Path) -> Option<String> {
-    let output = Command::new("bsdtar")
-        .arg("-xOf")
-        .arg(path)
-        .arg("loader/entries/01-archiso-linux.conf")
-        .output()
-        .ok()?;
-    if output.status.success() {
+    // Windows has no bsdtar, but its tar.exe is libarchive as well
+    for tar in ["bsdtar", "tar"] {
+        let Ok(output) = Command::new(tar)
+            .arg("-xOf")
+            .arg(path)
+            .arg("loader/entries/01-archiso-linux.conf")
+            .output()
+        else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
         let text = String::from_utf8_lossy(&output.stdout);
         if let Some(uuid) = text
             .split("archisosearchuuid=")
@@ -825,6 +907,7 @@ pub fn iso_build_date(path: &Path) -> Option<String> {
                 return Some(date);
             }
         }
+        break;
     }
 
     // ARCH_202612 style label: only the month is known
@@ -962,8 +1045,9 @@ pub fn generate_expand(
         .replace("@ISO_NAME@", ISO_NAME)
         .replace("@ISO_URL@", ISO_URL)
         .replace("@ISO_DIR@", &iso_dir_literal(iso_dir))
-        .replace("@GUEST_EXPAND@", EXPAND_GUEST_TEMPLATE.trim_end())
-        .replace("@DRIVER@", DRIVER_TEMPLATE.trim_end());
+        .replace("@ACCEL@", &platform::accel_line())
+        .replace("@GUEST_EXPAND@", EXPAND_GUEST_TEMPLATE.trim_end());
+    let script = fill_serial(script, platform::os());
 
     let path = out.join("expand-vm.sh");
     fs::write(&path, script)?;
@@ -1324,6 +1408,12 @@ mod tests {
             "@PASSWORD_Q@",
             "@PACKAGE_SETUP@",
             "@ISO_DIR@",
+            "@ACCEL@",
+            "@PATH_FIX@",
+            "@SERIAL_SETUP@",
+            "@SERIAL_ARGS@",
+            "@DRIVER_NAME@",
+            "@DRIVER_RUN@",
         ] {
             assert!(!install.contains(placeholder), "leftover {placeholder}");
         }
@@ -1369,6 +1459,88 @@ mod tests {
         check("driver.sh", &driver, "bash", &["-n"]);
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn windows_fragments_stay_valid_bash() {
+        let dir = out_dir("windows-bash");
+        for (name, template) in [
+            ("install.sh", INSTALL_TEMPLATE),
+            ("inject.sh", INJECT_TEMPLATE),
+            ("extract.sh", EXTRACT_TEMPLATE),
+            ("expand.sh", EXPAND_TEMPLATE),
+            ("edit-net.sh", EDIT_NET_TEMPLATE),
+        ] {
+            // the remaining placeholders are harmless shell words; the
+            // serial fragments must not break the script's syntax
+            let script = fill_serial(template.to_string(), platform::HostOs::Windows);
+            let path = dir.join(name);
+            fs::write(&path, script).unwrap();
+            let out = std::process::Command::new("bash")
+                .arg("-n")
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{name} failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn serial_driver_follows_the_platform() {
+        let posix = serial(platform::HostOs::Linux);
+        assert_eq!(posix.driver_name, "drive.sh");
+        assert_eq!(posix.driver, DRIVER_TEMPLATE);
+        assert!(posix.setup.contains("mkfifo"));
+        assert!(posix.qemu_args.contains("-serial pipe:$WORK/serial"));
+        assert!(posix.driver_run.starts_with("bash "));
+
+        let mac = serial(platform::HostOs::MacOs);
+        assert_eq!(mac.driver_name, "drive.sh");
+
+        let windows = serial(platform::HostOs::Windows);
+        assert_eq!(windows.driver_name, "drive.ps1");
+        assert_eq!(windows.driver, DRIVER_PS_TEMPLATE);
+        assert!(windows.setup.is_empty());
+        assert!(windows.qemu_args.contains("-chardev pipe,id=serial0"));
+        assert!(windows.qemu_args.contains("-serial chardev:serial0"));
+        assert!(windows.driver_run.starts_with("powershell "));
+    }
+
+    #[test]
+    fn windows_templates_use_windows_paths_and_the_pipe_driver() {
+        let script = fill_serial(
+            "@PATH_FIX@\n@SERIAL_SETUP@\n@SERIAL_ARGS@\n@DRIVER_NAME@\n@DRIVER_RUN@\n@DRIVER@"
+                .to_string(),
+            platform::HostOs::Windows,
+        );
+        assert!(script.contains("cygpath -m"));
+        assert!(script.contains("SERIAL_NAME="));
+        assert!(script.contains("NamedPipeClientStream"));
+        assert!(script.contains("-chardev pipe,id=serial0,path=$SERIAL_NAME"));
+        assert!(script.contains("drive.ps1"));
+        assert!(script.contains("powershell -NoProfile"));
+        assert!(!script.contains("mkfifo"));
+        assert!(!script.contains('@'), "leftover placeholder:\n{script}");
+    }
+
+    #[test]
+    fn posix_templates_keep_the_fifo_driver() {
+        let script = fill_serial(
+            "@PATH_FIX@|@SERIAL_SETUP@|@SERIAL_ARGS@|@DRIVER_NAME@|@DRIVER_RUN@|@DRIVER@"
+                .to_string(),
+            platform::HostOs::MacOs,
+        );
+        assert!(script.starts_with('|'), "no Windows path fix");
+        assert!(!script.contains("cygpath"));
+        assert!(script.contains("mkfifo"));
+        assert!(script.contains("-serial pipe:$WORK/serial"));
+        assert!(script.contains("drive.sh"));
+        assert!(!script.contains('@'), "leftover placeholder:\n{script}");
     }
 
     #[test]

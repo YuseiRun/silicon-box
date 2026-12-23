@@ -2701,16 +2701,45 @@ fn draw_installing(frame: &mut Frame, app: &App, area: Rect) {
         .iter()
         .map(|line| Line::from(Span::styled(line.clone(), dim())))
         .collect();
+    let stoppable = app
+        .install
+        .as_ref()
+        .is_some_and(|state| matches!(state.job, Job::Extract | Job::Inject));
     frame.render_widget(
         Paragraph::new(log_lines).block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(dim())
-                .title(" Log "),
+                .title(if stoppable {
+                    " Log (k: stop) "
+                } else {
+                    " Log "
+                }),
         ),
         rows[2],
     );
+
+    if app.quit_confirm {
+        let operation = app
+            .install
+            .as_ref()
+            .map(|state| state.job.operation())
+            .unwrap_or("a VM task");
+        draw_toast(
+            frame,
+            area,
+            "Quit?",
+            vec![
+                Line::from(format!("Silicon Box is currently executing: {operation}")),
+                Line::from("Press ctrl+c again to kill the current process and application"),
+            ],
+            Line::from(Span::styled(
+                "[Ctrl+C] kill and quit   [any other key] keep going",
+                dim(),
+            )),
+        );
+    }
 }
 
 fn draw_done(frame: &mut Frame, app: &App, area: Rect) {
@@ -3011,6 +3040,7 @@ mod tests {
             log: vec!["### [guest] pacstrap".into()],
             rx,
             result: None,
+            pid: Default::default(),
         });
         let text = render(&mut app);
         assert!(text.contains("Progress"));
@@ -3030,6 +3060,7 @@ mod tests {
             log: vec![],
             rx,
             result: Some(Ok(())),
+            pid: Default::default(),
         });
         let text = render(&mut app);
         assert!(text.contains("VM created successfully"));
@@ -3242,6 +3273,7 @@ mod tests {
             log: vec![],
             rx,
             result: Some(Ok(())),
+            pid: Default::default(),
         });
         app.iso_removal_prompt = Some(std::path::PathBuf::from(
             "/tmp/archlinux-x86_64.iso.old-2026.12.22",

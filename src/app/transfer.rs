@@ -60,6 +60,17 @@ impl App {
         dir
     }
 
+    /// Folder injected files go to by default: the inbox in the VM user's
+    /// home (created when the VM is installed).
+    pub(super) fn default_inject_dest(&self) -> String {
+        let user = self.username.value.trim();
+        if user.is_empty() || user == "root" {
+            "/root/inbox".to_string()
+        } else {
+            format!("/home/{user}/inbox")
+        }
+    }
+
     /// Split the inject input into the part before the last comma (comma
     /// included) and the segment being typed.
     pub(super) fn inject_split(&self) -> (String, String) {
@@ -686,6 +697,18 @@ mod tests {
         assert_eq!(app.extract_dest, "one");
         press(app, KeyCode::Esc);
         assert_eq!(app.step, Step::ExtractPath);
+    }
+
+    #[test]
+    fn injection_destination_follows_the_vm_user() {
+        let mut temp = safe_app("transfer-inject-dest");
+        let app = &mut temp.app;
+        app.username = TextInput::new("sibox");
+        assert_eq!(app.default_inject_dest(), "/home/sibox/inbox");
+        app.username = TextInput::new("root");
+        assert_eq!(app.default_inject_dest(), "/root/inbox");
+        app.username = TextInput::new("");
+        assert_eq!(app.default_inject_dest(), "/root/inbox");
     }
 
     #[test]

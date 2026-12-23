@@ -190,6 +190,8 @@ pub struct App {
     pub install_log_saved: Option<PathBuf>,
     /// asking whether the generated scripts should be deleted
     pub confirm_delete_scripts: bool,
+    /// Ctrl+C was pressed once while a job runs: asking to press it again
+    pub quit_confirm: bool,
     pub quit: bool,
 }
 
@@ -369,6 +371,7 @@ impl App {
             install_disk_removed: false,
             install_log_saved: None,
             confirm_delete_scripts: false,
+            quit_confirm: false,
             quit: false,
         }
     }
@@ -419,6 +422,15 @@ impl App {
 
     pub fn handle_key(&mut self, key: KeyEvent) {
         let code = key.code;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        // Ctrl+C works everywhere: in text inputs it would otherwise be
+        // typed as a plain 'c'
+        if code == KeyCode::Char('c') && ctrl {
+            self.handle_quit();
+            return;
+        }
+        // any other key cancels a pending "press ctrl+c again"
+        self.quit_confirm = false;
         match self.step {
             Step::Start => self.key_start(key),
             Step::List => self.key_list(key),
@@ -472,7 +484,7 @@ impl App {
             Step::FileName => self.key_file_name(key),
             Step::Nickname => self.key_nickname(key),
             Step::Confirm => self.key_confirm(key),
-            Step::Installing => {}
+            Step::Installing => self.key_installing(key),
             Step::Done => self.key_done(key),
         }
     }
@@ -1501,6 +1513,7 @@ mod tests {
             log: log.iter().map(|line| line.to_string()).collect(),
             rx,
             result: None,
+            pid: Default::default(),
         });
         app.poll_install();
         app

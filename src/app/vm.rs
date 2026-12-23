@@ -243,7 +243,7 @@ impl App {
                     self.inject_input.clear();
                     self.inject_items.clear();
                     self.inject_checked_for.clear();
-                    self.inject_dest = "/root/inbox".to_string();
+                    self.inject_dest = self.default_inject_dest();
                     self.error = None;
                     self.step = Step::InjectPaths;
                     self.refresh_completions();
@@ -588,7 +588,7 @@ mod tests {
         app.menu_index = 3;
         press(app, KeyCode::Enter);
         assert_eq!(app.step, Step::InjectPaths);
-        assert_eq!(app.inject_dest, "/root/inbox");
+        assert_eq!(app.inject_dest, "/home/sibox/inbox");
 
         // delete
         app.step = Step::VmMenu;

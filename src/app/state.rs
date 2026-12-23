@@ -4,7 +4,10 @@ use crate::{input::TextInput, packages};
 use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::mpsc::{self, Receiver},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver},
+    },
     thread,
 };
 
@@ -378,6 +381,18 @@ impl Job {
             Job::UpdateIso => "Arch ISO updated!",
         }
     }
+
+    /// What the quit toast calls the running job.
+    pub fn operation(self) -> &'static str {
+        match self {
+            Job::Install => "creating a VM",
+            Job::Expand => "expanding the VM disk",
+            Job::EditNet => "editing the VM connectivity",
+            Job::Extract => "extracting files",
+            Job::Inject => "injecting files",
+            Job::UpdateIso => "updating the Arch ISO",
+        }
+    }
 }
 
 pub enum InstallMsg {
@@ -391,6 +406,8 @@ pub struct InstallState {
     pub log: Vec<String>,
     pub rx: Receiver<InstallMsg>,
     pub result: Option<Result<(), String>>,
+    /// pid of the running script (it leads its own process group), for kill()
+    pub pid: Arc<Mutex<Option<u32>>>,
 }
 
 impl InstallState {
@@ -398,16 +415,25 @@ impl InstallState {
     pub fn start(dir: &Path, job: Job) -> Self {
         let (tx, rx) = mpsc::channel();
         let dir = dir.to_path_buf();
+        let pid = Arc::new(Mutex::new(None));
+        let worker_pid = pid.clone();
 
         thread::spawn(move || {
-            let child = Command::new("bash")
+            let mut command = Command::new("bash");
+            command
                 .arg("-c")
                 .arg(format!("exec bash {} 2>&1", job.script()))
                 .current_dir(&dir)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn();
+                .stderr(Stdio::null());
+            #[cfg(unix)]
+            {
+                // own process group, so a kill reaches QEMU as well
+                use std::os::unix::process::CommandExt;
+                command.process_group(0);
+            }
+            let child = command.spawn();
 
             let mut child = match child {
                 Ok(child) => child,
@@ -416,6 +442,7 @@ impl InstallState {
                     return;
                 }
             };
+            *worker_pid.lock().unwrap() = Some(child.id());
 
             let stdout = child.stdout.take().expect("piped stdout");
             let line_tx = tx.clone();
@@ -428,6 +455,7 @@ impl InstallState {
             });
 
             let status = child.wait();
+            *worker_pid.lock().unwrap() = None;
             let _ = reader.join();
 
             let result = match status {
@@ -444,6 +472,27 @@ impl InstallState {
             log: Vec::new(),
             rx,
             result: None,
+            pid,
+        }
+    }
+
+    /// Stop the running script and the VM it started (its whole process
+    /// group gets a TERM, so the script's cleanup trap runs).
+    pub fn kill(&self) {
+        let Some(pid) = *self.pid.lock().unwrap() else {
+            return;
+        };
+        #[cfg(unix)]
+        {
+            let _ = Command::new("kill")
+                .args(["-TERM", &format!("-{pid}")])
+                .status();
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &pid.to_string()])
+                .status();
         }
     }
 }

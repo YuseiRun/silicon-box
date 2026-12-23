@@ -38,6 +38,7 @@ impl App {
             }
         }
         if done {
+            self.quit_confirm = false;
             let extract_failed = finished_job == Some(Job::Extract) && !success;
             if finished_job == Some(Job::Extract) {
                 if let Some(registry) = &self.registry {
@@ -132,6 +133,36 @@ impl App {
         }
     }
 
+    /// Keys on the progress screen: k (or Esc) stops an extract/inject job.
+    pub(super) fn key_installing(&mut self, key: KeyEvent) {
+        let code = key.code;
+        if !matches!(code, KeyCode::Char('k') | KeyCode::Esc) {
+            return;
+        }
+        if let Some(state) = &self.install {
+            if matches!(state.job, Job::Extract | Job::Inject) {
+                state.kill();
+                self.notice = Some("Stopping the job...".into());
+            }
+        }
+    }
+
+    /// Ctrl+C: leave at once, or ask first while a job is running; the
+    /// second press kills the job and then the app.
+    pub(super) fn handle_quit(&mut self) {
+        let running = self.install.is_some() && self.step == Step::Installing;
+        if !running {
+            self.quit = true;
+        } else if !self.quit_confirm {
+            self.quit_confirm = true;
+        } else {
+            if let Some(state) = &self.install {
+                state.kill();
+            }
+            self.quit = true;
+        }
+    }
+
     /// The finished job's whole log, ending with the error when it failed.
     fn job_log(state: &InstallState) -> String {
         let mut text = state.log.join("\n");
@@ -199,6 +230,7 @@ mod tests {
             log: Vec::new(),
             rx,
             result: None,
+            pid: Default::default(),
         });
         tx
     }
@@ -415,5 +447,96 @@ mod tests {
 
         app.set_run_finished(Err(std::io::Error::other("nope")));
         assert!(app.error.as_ref().unwrap().contains("failed to run the VM"));
+    }
+
+    #[test]
+    fn ctrl_c_quits_or_confirms_while_a_job_runs() {
+        let mut temp = bare_app("install-ctrl-c");
+        let app = &mut temp.app;
+        // no job: leaves at once
+        ctrl(app, 'c');
+        assert!(app.quit);
+
+        app.quit = false;
+        let _tx = start_fake(app, Job::Extract);
+        app.step = Step::Installing;
+        ctrl(app, 'c');
+        assert!(app.quit_confirm);
+        assert!(!app.quit);
+        // another key cancels the pending quit
+        press(app, KeyCode::Char('x'));
+        assert!(!app.quit_confirm);
+        ctrl(app, 'c');
+        assert!(app.quit_confirm);
+        assert!(!app.quit);
+        ctrl(app, 'c');
+        assert!(app.quit);
+
+        // a job that finishes on its own clears the flag
+        app.quit = false;
+        let tx = start_fake(app, Job::Inject);
+        app.step = Step::Installing;
+        ctrl(app, 'c');
+        assert!(app.quit_confirm);
+        tx.send(InstallMsg::Done(Ok(()))).unwrap();
+        app.poll_install();
+        assert!(!app.quit_confirm);
+    }
+
+    #[test]
+    fn kill_stops_a_running_job() {
+        let mut temp = bare_app("install-kill");
+        let app = &mut temp.app;
+        // a script that would run for a long time
+        std::fs::write(
+            app.work_dir().join("extract-vm.sh"),
+            "#!/bin/bash\necho started\nsleep 30\necho never\n",
+        )
+        .unwrap();
+        app.install = Some(InstallState::start(&app.work_dir(), Job::Extract));
+        app.step = Step::Installing;
+
+        // wait until the child is registered
+        let pid = app.install.as_ref().unwrap().pid.clone();
+        for _ in 0..250 {
+            if pid.lock().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(pid.lock().unwrap().is_some());
+
+        ctrl(app, 'c'); // first: ask
+        assert!(!app.quit);
+        ctrl(app, 'c'); // second: kill + quit
+        assert!(app.quit);
+
+        // the job reports back quickly instead of sleeping 30 s
+        let start = std::time::Instant::now();
+        let mut done = false;
+        while start.elapsed() < std::time::Duration::from_secs(10) {
+            app.poll_install();
+            if app
+                .install
+                .as_ref()
+                .and_then(|state| state.result.as_ref())
+                .is_some()
+            {
+                done = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(done, "the killed job reported back");
+        assert!(
+            app.install
+                .as_ref()
+                .unwrap()
+                .result
+                .as_ref()
+                .unwrap()
+                .is_err()
+        );
+        assert!(!app.install.as_ref().unwrap().log.is_empty());
     }
 }

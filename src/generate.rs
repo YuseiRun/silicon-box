@@ -1325,6 +1325,9 @@ mod tests {
         ] {
             assert!(!install.contains(placeholder), "leftover {placeholder}");
         }
+        // the inbox of the VM user exists right after the install
+        assert!(install.contains("mkdir -p /home/opencode/inbox"));
+        assert!(install.contains("chown opencode: /home/opencode/inbox"));
 
         let check = |name: &str, content: &str, program: &str, args: &[&str]| {
             let path = dir.join(name);

@@ -21,6 +21,7 @@ use ratatui::{
 mod app;
 mod disk;
 mod generate;
+mod host;
 mod input;
 mod packages;
 mod profiles;

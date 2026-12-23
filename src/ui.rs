@@ -619,6 +619,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
 
     let items = vec![
         ListItem::new("Set defaults"),
+        ListItem::new(format!("Profile stats: {}", app.stats_mode.label())),
         ListItem::new("Check for updates"),
         ListItem::new(format!("Theme: {}", theme::THEMES[app.theme_index].name)),
         ListItem::new(format!(
@@ -1390,6 +1391,55 @@ fn draw_extract_command(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
 
+/// Host RAM line and the "above 50%" warning shared by the RAM screens.
+fn ram_host_lines(app: &App, show_requirement: bool) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let Some(total) = app.system_ram_gib else {
+        return lines;
+    };
+    lines.push(Line::from(Span::styled(
+        format!(
+            "This computer has {total} GiB of RAM - 50% is {} GiB.",
+            total / 2
+        ),
+        dim(),
+    )));
+    let Ok(gib) = app.memory_input.parse::<u64>() else {
+        return lines;
+    };
+    if !app.ram_above_half(gib) {
+        return lines;
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!("{gib} GiB is more than 50% of this computer's {total} GiB."),
+        Style::default().fg(theme::theme().error),
+    )));
+    if show_requirement {
+        if let Some(min) = app.selected_min_ram() {
+            lines.push(Line::from(Span::styled(
+                format!("The selected profile needs at least {min} GiB of RAM."),
+                Style::default().fg(theme::theme().error),
+            )));
+        }
+    }
+    if app.ram_confirm.is_some() {
+        lines.push(Line::from(vec![
+            Span::raw("Use it anyway?  "),
+            Span::styled("[y]", accent().add_modifier(Modifier::BOLD)),
+            Span::raw(" yes   "),
+            Span::styled("[n]", accent().add_modifier(Modifier::BOLD)),
+            Span::raw(" no"),
+        ]));
+    } else {
+        lines.push(Line::from(Span::styled(
+            "Press Enter to confirm going above 50%.",
+            dim(),
+        )));
+    }
+    lines
+}
+
 fn draw_ram(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
         heading("Step 3/12 - RAM"),
@@ -1412,6 +1462,7 @@ fn draw_ram(frame: &mut Frame, app: &App, area: Rect) {
             dim(),
         )),
     ];
+    lines.extend(ram_host_lines(app, true));
     push_error(&mut lines, app);
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
@@ -1433,6 +1484,7 @@ fn draw_edit_memory(frame: &mut Frame, app: &App, area: Rect) {
             Span::styled("  GiB", dim()),
         ]),
     ];
+    lines.extend(ram_host_lines(app, false));
     push_error(&mut lines, app);
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
@@ -2763,6 +2815,32 @@ mod tests {
             let text = render(&mut app);
             assert!(text.contains("██"), "{step:?} missing logo");
         }
+    }
+
+    #[test]
+    fn settings_shows_the_profile_stats_toggle() {
+        let mut app = app_at(Step::Settings);
+        let text = render(&mut app);
+        assert!(text.contains("Profile stats: min"));
+        app.stats_mode = crate::profiles::Variant::Recommended;
+        let text = render(&mut app);
+        assert!(text.contains("Profile stats: recommended"));
+    }
+
+    #[test]
+    fn ram_step_warns_above_half_the_host_ram() {
+        let mut app = app_at(Step::RamSize);
+        app.system_ram_gib = Some(8);
+        app.memory_input = "6".into();
+        let text = render(&mut app);
+        assert!(text.contains("50% is 4 GiB"));
+        assert!(text.contains("more than 50%"));
+        assert!(text.contains("Press Enter to confirm"));
+
+        app.ram_confirm = Some(6);
+        let text = render(&mut app);
+        assert!(text.contains("Use it anyway?"));
+        assert!(text.contains("[y]"));
     }
 
     #[test]

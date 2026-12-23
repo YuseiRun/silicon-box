@@ -16,6 +16,48 @@ impl Variant {
             Variant::Recommended => "recommended",
         }
     }
+
+    /// The other variant.
+    pub fn toggled(self) -> Self {
+        match self {
+            Variant::Min => Variant::Recommended,
+            Variant::Recommended => Variant::Min,
+        }
+    }
+}
+
+/// Language and variant of a preset-style profile name (`"Rust (min)"`).
+/// Plain names like `"Rust"` are custom profiles and return None.
+pub fn preset_variant(name: &str) -> Option<(&'static str, Variant)> {
+    let name = name.trim();
+    let lower = name.to_ascii_lowercase();
+    let (base, variant) = if lower.ends_with(" (min)") {
+        (&name[..name.len() - " (min)".len()], Variant::Min)
+    } else if lower.ends_with(" (recommended)") {
+        (
+            &name[..name.len() - " (recommended)".len()],
+            Variant::Recommended,
+        )
+    } else {
+        return None;
+    };
+    let base = base.trim();
+    PRESETS
+        .iter()
+        .find(|preset| preset.variant == variant && preset.language.eq_ignore_ascii_case(base))
+        .map(|preset| (preset.language, preset.variant))
+}
+
+/// Name of the preset profile for a language and variant.
+pub fn preset_name(language: &str, variant: Variant) -> String {
+    format!("{language} ({})", variant.label())
+}
+
+/// Built-in stats for a language and variant.
+pub fn preset_stats(language: &str, variant: Variant) -> Option<&'static Preset> {
+    PRESETS
+        .iter()
+        .find(|preset| preset.variant == variant && preset.language.eq_ignore_ascii_case(language))
 }
 
 /// A built-in language preset: one profile per variant.
@@ -166,6 +208,31 @@ mod tests {
         names.dedup();
         assert_eq!(names.len(), count);
         assert_eq!(count, 20);
+    }
+
+    #[test]
+    fn preset_names_map_to_language_and_variant() {
+        assert_eq!(preset_variant("Rust (min)"), Some(("Rust", Variant::Min)));
+        assert_eq!(
+            preset_variant("rust (RECOMMENDED)"),
+            Some(("Rust", Variant::Recommended))
+        );
+        assert_eq!(
+            preset_variant("JavaScript/TypeScript (min)"),
+            Some(("JavaScript/TypeScript", Variant::Min))
+        );
+        // a plain name is a custom profile, not a preset
+        assert_eq!(preset_variant("Rust"), None);
+        assert_eq!(preset_variant("my-rust (min)"), None);
+        assert_eq!(preset_name("Go", Variant::Recommended), "Go (recommended)");
+        assert_eq!(preset_stats("go", Variant::Min).unwrap().ram, "2");
+        assert!(preset_stats("Haskell", Variant::Min).is_none());
+    }
+
+    #[test]
+    fn variants_toggle_between_each_other() {
+        assert_eq!(Variant::Min.toggled(), Variant::Recommended);
+        assert_eq!(Variant::Recommended.toggled(), Variant::Min);
     }
 
     #[test]

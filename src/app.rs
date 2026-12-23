@@ -12,7 +12,7 @@ use ratatui::{
 };
 
 use crate::{
-    disk, generate,
+    disk, generate, host,
     input::{Mode, Outcome, TextInput},
     packages, profiles, registry, theme,
     usb::UsbDevice,
@@ -186,6 +186,9 @@ pub const INITIAL_DISK: &str = "10";
 pub const INITIAL_RAM: &str = "4";
 pub const INITIAL_USER: &str = "sibox";
 pub const INITIAL_PASSWORD: &str = "";
+
+/// Entries in the Settings menu (see `draw_settings`).
+pub const SETTINGS_ITEMS: usize = 7;
 
 /// Built-in extract command; `$SRC`, `$OUT`, `$IMAGE_NAME` and
 /// `$EXTRACT_PATH` are exported in the appliance.
@@ -568,6 +571,12 @@ pub struct App {
     pub scripts: Vec<String>,
     pub script_cursor: usize,
     pub settings_index: usize,
+    /// min or recommended stats used for the language presets
+    pub stats_mode: profiles::Variant,
+    /// total RAM of this computer in GiB, when it can be detected
+    pub system_ram_gib: Option<u64>,
+    /// RAM value waiting for the "above 50% of host RAM" y/n answer
+    pub ram_confirm: Option<u64>,
     pub defaults_index: usize,
     /// profile whose defaults are being edited (None = Generic Default)
     pub defaults_profile: Option<i64>,
@@ -683,6 +692,13 @@ impl App {
         let username = get("default_user").unwrap_or_else(|| INITIAL_USER.to_string());
         let password = get("default_password").unwrap_or_else(|| INITIAL_PASSWORD.to_string());
         let packages_input = get("default_packages").unwrap_or_default();
+        let stats_mode = get("stats_mode")
+            .map(|value| match value.as_str() {
+                "recommended" => profiles::Variant::Recommended,
+                _ => profiles::Variant::Min,
+            })
+            .unwrap_or(profiles::Variant::Min);
+        let system_ram_gib = host::total_ram_gib();
         let iso_dir = registry
             .as_ref()
             .and_then(|registry| registry.iso_dir())
@@ -733,6 +749,9 @@ impl App {
             scripts: Vec::new(),
             script_cursor: 0,
             settings_index: 0,
+            stats_mode,
+            system_ram_gib,
+            ram_confirm: None,
             defaults_index: 0,
             defaults_profile: None,
             profiles,
@@ -1308,12 +1327,10 @@ impl App {
 
     /// Re-fill the wizard fields from the profile chosen for this VM.
     fn apply_profile_to_wizard(&mut self) {
-        self.disk_input = self
-            .profile_value("default_disk")
-            .unwrap_or_else(|| INITIAL_DISK.to_string());
-        self.memory_input = self
-            .profile_value("default_ram")
-            .unwrap_or_else(|| INITIAL_RAM.to_string());
+        let (disk, ram) = self.wizard_stats();
+        self.disk_input = disk;
+        self.memory_input = ram;
+        self.ram_confirm = None;
         let username = self
             .profile_value("default_user")
             .unwrap_or_else(|| INITIAL_USER.to_string());
@@ -1338,6 +1355,98 @@ impl App {
             .profile_value("extract_cmd_global")
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| DEFAULT_EXTRACT_COMMAND.to_string());
+    }
+
+    /// Disk and RAM the wizard starts with: the chosen profile's values,
+    /// swapped to the min/recommended variant picked in Settings when the
+    /// profile is a language preset. A recommended value is never above
+    /// half the host RAM; a min above it is kept (it is the requirement)
+    /// and confirmed on the RAM screen.
+    fn wizard_stats(&self) -> (String, String) {
+        let mut disk = self
+            .profile_value("default_disk")
+            .unwrap_or_else(|| INITIAL_DISK.to_string());
+        let mut ram = self
+            .profile_value("default_ram")
+            .unwrap_or_else(|| INITIAL_RAM.to_string());
+        if let Some((language, variant)) = self
+            .wizard_profile
+            .and_then(|id| self.profile_name(id))
+            .and_then(|name| profiles::preset_variant(&name))
+        {
+            if variant != self.stats_mode {
+                if let Some((other_disk, other_ram)) =
+                    self.counterpart_stats(language, self.stats_mode)
+                {
+                    disk = other_disk;
+                    ram = other_ram;
+                }
+            }
+        }
+        if self.stats_mode == profiles::Variant::Recommended {
+            if let Some(half) = self.half_ram() {
+                if self.selected_min_ram().unwrap_or(0) <= half {
+                    if let Ok(gib) = ram.parse::<u64>() {
+                        ram = gib.min(half).to_string();
+                    }
+                }
+            }
+        }
+        (disk, ram)
+    }
+
+    /// Disk/RAM saved in the counterpart preset profile, falling back to
+    /// the built-in table.
+    fn counterpart_stats(
+        &self,
+        language: &str,
+        variant: profiles::Variant,
+    ) -> Option<(String, String)> {
+        let preset = profiles::preset_stats(language, variant)?;
+        let saved = self
+            .profiles
+            .iter()
+            .find(|profile| {
+                profile
+                    .name
+                    .eq_ignore_ascii_case(&profiles::preset_name(language, variant))
+            })
+            .and_then(|profile| {
+                let registry = self.registry.as_ref()?;
+                Some((
+                    registry.profile_setting(profile.id, "default_disk"),
+                    registry.profile_setting(profile.id, "default_ram"),
+                ))
+            });
+        let (saved_disk, saved_ram) = saved.unwrap_or((None, None));
+        Some((
+            saved_disk.unwrap_or_else(|| preset.disk.to_string()),
+            saved_ram.unwrap_or_else(|| preset.ram.to_string()),
+        ))
+    }
+
+    /// Minimum RAM (GiB) the selected profile is designed for.
+    pub fn selected_min_ram(&self) -> Option<u64> {
+        if let Some((language, _)) = self
+            .wizard_profile
+            .and_then(|id| self.profile_name(id))
+            .and_then(|name| profiles::preset_variant(&name))
+        {
+            return profiles::preset_stats(language, profiles::Variant::Min)
+                .and_then(|preset| preset.ram.parse().ok());
+        }
+        self.profile_value("default_ram")
+            .and_then(|value| value.parse().ok())
+    }
+
+    /// Half of this computer's RAM, when it can be detected.
+    pub fn half_ram(&self) -> Option<u64> {
+        self.system_ram_gib.map(host::ram_limit_gib)
+    }
+
+    /// Whether this much RAM would take more than half of the host.
+    pub fn ram_above_half(&self, gib: u64) -> bool {
+        self.half_ram().is_some_and(|half| gib > half)
     }
 
     fn reset_defaults(&mut self) {
@@ -1891,6 +2000,13 @@ impl App {
         }
     }
 
+    fn toggle_stats_mode(&mut self) {
+        self.stats_mode = self.stats_mode.toggled();
+        if let Some(registry) = &self.registry {
+            let _ = registry.set_setting("stats_mode", self.stats_mode.label());
+        }
+    }
+
     fn toggle_vim_mode(&mut self) {
         self.vim_mode = !self.vim_mode;
         if let Some(registry) = &self.registry {
@@ -2307,10 +2423,11 @@ impl App {
 
             Step::Settings => match code {
                 KeyCode::Up | KeyCode::Char('k') => {
-                    self.settings_index = (self.settings_index + 5) % 6;
+                    self.settings_index =
+                        (self.settings_index + SETTINGS_ITEMS - 1) % SETTINGS_ITEMS;
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    self.settings_index = (self.settings_index + 1) % 6;
+                    self.settings_index = (self.settings_index + 1) % SETTINGS_ITEMS;
                 }
                 KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Char('l') => {
                     match self.settings_index {
@@ -2323,18 +2440,19 @@ impl App {
                             self.error = None;
                             self.step = Step::Profiles;
                         }
-                        1 => {
+                        1 => self.toggle_stats_mode(),
+                        2 => {
                             self.refresh_updates();
                             self.error = None;
                             self.notice = None;
                             self.step = Step::Updates;
                         }
-                        2 => {
+                        3 => {
                             self.theme_saved = self.theme_index;
                             self.step = Step::Themes;
                         }
-                        3 => self.toggle_vim_mode(),
-                        4 => self.toggle_banner(),
+                        4 => self.toggle_vim_mode(),
+                        5 => self.toggle_banner(),
                         _ => self.step = Step::Start,
                     }
                 }
@@ -2859,27 +2977,50 @@ impl App {
             },
 
             Step::RamSize => match code {
+                KeyCode::Char('y') | KeyCode::Char('Y') if self.ram_confirm.is_some() => {
+                    self.memory_gib = self.ram_confirm.take();
+                    self.error = None;
+                    self.step = Step::Network;
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') if self.ram_confirm.is_some() => {
+                    self.ram_confirm = None;
+                    self.error = None;
+                }
                 KeyCode::Char('u') if ctrl => {
                     self.memory_input.clear();
+                    self.ram_confirm = None;
                     self.error = None;
                 }
                 KeyCode::Char(c) if c.is_ascii_digit() => {
                     self.memory_input.push(c);
+                    self.ram_confirm = None;
                     self.error = None;
                 }
                 KeyCode::Backspace => {
                     self.memory_input.pop();
+                    self.ram_confirm = None;
                     self.error = None;
                 }
                 KeyCode::Enter => match self.memory_input.parse::<u64>() {
                     Ok(gib) if (1..=128).contains(&gib) => {
-                        self.memory_gib = Some(gib);
-                        self.error = None;
-                        self.step = Step::Network;
+                        if self.ram_above_half(gib) {
+                            self.ram_confirm = Some(gib);
+                            self.error = None;
+                        } else {
+                            self.memory_gib = Some(gib);
+                            self.error = None;
+                            self.step = Step::Network;
+                        }
                     }
                     _ => self.error = Some("Enter a whole number of GiB for RAM (1-128).".into()),
                 },
-                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::DiskSize,
+                KeyCode::Esc | KeyCode::Char('h') => {
+                    if self.ram_confirm.is_some() {
+                        self.ram_confirm = None;
+                    } else {
+                        self.step = Step::DiskSize;
+                    }
+                }
                 _ => {}
             },
 
@@ -2952,26 +3093,48 @@ impl App {
             },
 
             Step::EditMemory => match code {
+                KeyCode::Char('y') | KeyCode::Char('Y') if self.ram_confirm.is_some() => {
+                    self.memory_gib = self.ram_confirm.take();
+                    self.apply_memory_edit();
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') if self.ram_confirm.is_some() => {
+                    self.ram_confirm = None;
+                    self.error = None;
+                }
                 KeyCode::Char('u') if ctrl => {
                     self.memory_input.clear();
+                    self.ram_confirm = None;
                     self.error = None;
                 }
                 KeyCode::Char(c) if c.is_ascii_digit() => {
                     self.memory_input.push(c);
+                    self.ram_confirm = None;
                     self.error = None;
                 }
                 KeyCode::Backspace => {
                     self.memory_input.pop();
+                    self.ram_confirm = None;
                     self.error = None;
                 }
                 KeyCode::Enter => match self.memory_input.parse::<u64>() {
                     Ok(gib) if (1..=128).contains(&gib) => {
-                        self.memory_gib = Some(gib);
-                        self.apply_memory_edit();
+                        if self.ram_above_half(gib) {
+                            self.ram_confirm = Some(gib);
+                            self.error = None;
+                        } else {
+                            self.memory_gib = Some(gib);
+                            self.apply_memory_edit();
+                        }
                     }
                     _ => self.error = Some("Enter a whole number of GiB for RAM (1-128).".into()),
                 },
-                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::EditMenu,
+                KeyCode::Esc | KeyCode::Char('h') => {
+                    if self.ram_confirm.is_some() {
+                        self.ram_confirm = None;
+                    } else {
+                        self.step = Step::EditMenu;
+                    }
+                }
                 _ => {}
             },
 
@@ -3001,6 +3164,7 @@ impl App {
                     2 => self.step = Step::EditNet,
                     3 => {
                         self.memory_input = self.memory_gib.unwrap_or(4).to_string();
+                        self.ram_confirm = None;
                         self.step = Step::EditMemory;
                     }
                     4 => {
@@ -3149,6 +3313,7 @@ impl App {
                 KeyCode::Enter => match self.disk_input.parse::<u64>() {
                     Ok(gib) if gib >= 6 => {
                         self.disk_gib = Some(gib);
+                        self.ram_confirm = None;
                         self.error = None;
                         self.step = Step::RamSize;
                     }
@@ -4073,6 +4238,146 @@ mod tests {
         app.choose_profile(0);
         assert_eq!(app.disk_input, "20");
         assert_eq!(app.memory_input, INITIAL_RAM);
+        drop(app);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn stats_mode_defaults_to_min_and_persists() {
+        let (registry, path) = temp_registry("stats-mode");
+        let mut app = App::with_registry(vec![], Some(registry));
+        assert_eq!(app.stats_mode, profiles::Variant::Min);
+        app.toggle_stats_mode();
+        assert_eq!(app.stats_mode, profiles::Variant::Recommended);
+        drop(app);
+
+        let registry = registry::Registry::open_at(&path).unwrap();
+        let app = App::with_registry(vec![], Some(registry));
+        assert_eq!(app.stats_mode, profiles::Variant::Recommended);
+        drop(app);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn the_settings_menu_toggles_stats() {
+        let (registry, path) = temp_registry("settings-stats");
+        let mut app = App::with_registry(vec![], Some(registry));
+        app.step = Step::Settings;
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.settings_index, 1);
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.stats_mode, profiles::Variant::Recommended);
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.settings_index, 0);
+        // wraps around the whole menu
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.settings_index, SETTINGS_ITEMS - 1);
+        drop(app);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn preset_choices_follow_the_stats_toggle() {
+        let (registry, path) = temp_registry("stats-toggle");
+        registry.set_setting("default_user", "sibox").unwrap();
+        restore_presets(&registry);
+        let mut app = App::with_registry(vec![], Some(registry));
+        app.system_ram_gib = Some(64);
+        app.start_new_vm();
+
+        // default is min: even the recommended profile pre-fills min stats
+        let recommended = app
+            .profiles
+            .iter()
+            .position(|profile| profile.name == "Rust (recommended)")
+            .unwrap()
+            + 1;
+        app.choose_profile(recommended);
+        assert_eq!(app.disk_input, "10");
+        assert_eq!(app.memory_input, "4");
+
+        // recommended: the min profile pre-fills the recommended stats
+        app.stats_mode = profiles::Variant::Recommended;
+        let min = app
+            .profiles
+            .iter()
+            .position(|profile| profile.name == "Rust (min)")
+            .unwrap()
+            + 1;
+        app.choose_profile(min);
+        assert_eq!(app.disk_input, "30");
+        assert_eq!(app.memory_input, "8");
+
+        // edits to the counterpart profile are respected
+        app.stats_mode = profiles::Variant::Min;
+        let min_id = app.profiles[min - 1].id;
+        app.registry
+            .as_ref()
+            .unwrap()
+            .set_profile_setting(min_id, "default_ram", "6")
+            .unwrap();
+        app.choose_profile(recommended);
+        assert_eq!(app.memory_input, "6");
+        drop(app);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_recommended_prefill_is_capped_at_half_the_host_ram() {
+        let (registry, path) = temp_registry("ram-cap");
+        registry.set_setting("default_user", "sibox").unwrap();
+        restore_presets(&registry);
+        let mut app = App::with_registry(vec![], Some(registry));
+        app.system_ram_gib = Some(12); // half = 6
+        app.stats_mode = profiles::Variant::Recommended;
+        app.start_new_vm();
+        let recommended = app
+            .profiles
+            .iter()
+            .position(|profile| profile.name == "Rust (recommended)")
+            .unwrap()
+            + 1;
+        app.choose_profile(recommended);
+        assert_eq!(app.memory_input, "6");
+        assert_eq!(app.disk_input, "30");
+
+        // the min is kept when even it is above half: it is the requirement
+        app.system_ram_gib = Some(6); // half = 3
+        app.stats_mode = profiles::Variant::Min;
+        let min = app
+            .profiles
+            .iter()
+            .position(|profile| profile.name == "Rust (min)")
+            .unwrap()
+            + 1;
+        app.choose_profile(min);
+        assert_eq!(app.memory_input, "4");
+        drop(app);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn ram_above_half_needs_a_confirmation() {
+        let (registry, path) = temp_registry("ram-confirm");
+        let mut app = App::with_registry(vec![], Some(registry));
+        app.system_ram_gib = Some(8); // half = 4
+        app.step = Step::RamSize;
+        app.memory_input = "6".into();
+
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.ram_confirm, Some(6));
+        assert_eq!(app.step, Step::RamSize);
+        assert_eq!(app.memory_gib, None);
+
+        // no goes back to editing
+        app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(app.ram_confirm, None);
+
+        // yes accepts the value
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(app.memory_gib, Some(6));
+        assert_eq!(app.step, Step::Network);
         drop(app);
         std::fs::remove_file(&path).unwrap();
     }

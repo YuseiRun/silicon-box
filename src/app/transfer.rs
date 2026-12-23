@@ -32,13 +32,19 @@ impl App {
                 return;
             }
         };
-        // imports start in the VM folder, the other pickers in the cwd
-        let base = match self.step {
-            Step::ImportPath => self.vm_dir.clone(),
-            _ => self.work_dir(),
-        };
+        let base = self.completion_base();
         self.completions = host_completions(&input, &base);
         self.completion_index = 0;
+    }
+
+    /// Folder relative input is completed from: the VM folder for imports,
+    /// the home folder for inject paths, the cwd for everything else.
+    pub(super) fn completion_base(&self) -> PathBuf {
+        match self.step {
+            Step::ImportPath => self.vm_dir.clone(),
+            Step::InjectPaths => home_dir().unwrap_or_else(|| self.work_dir()),
+            _ => self.work_dir(),
+        }
     }
 
     /// What completion applies to in the inject input: the segment after the
@@ -53,7 +59,11 @@ impl App {
         if !segment.is_empty() {
             return segment.to_string();
         }
-        let mut dir = self.work_dir().display().to_string();
+        // start browsing in the user's home folder
+        let mut dir = home_dir()
+            .unwrap_or_else(|| self.work_dir())
+            .display()
+            .to_string();
         if !dir.ends_with('/') {
             dir.push('/');
         }
@@ -437,23 +447,66 @@ mod tests {
         app.refresh_completions();
         assert!(app.completions.is_empty(), "the VM folder is empty");
 
-        // inject paths are completed from the working folder
+        // inject paths are completed from the typed folder
         app.step = Step::InjectPaths;
-        app.inject_input.clear();
-        app.refresh_completions();
-        assert!(app.completions.iter().any(|c| c.ends_with("usr/")));
-        assert!(app.completions.iter().any(|c| c.ends_with("usr-file")));
-
-        // an explicit segment wins over the folder
         app.inject_input = format!("{}/us", app.work_dir().display());
         app.refresh_completions();
         assert!(app.completions.iter().any(|c| c.ends_with("usr/")));
+        assert!(app.completions.iter().any(|c| c.ends_with("usr-file")));
 
         // extract destinations too
         app.step = Step::ExtractDest;
         app.extract_dest = format!("{}/us", app.work_dir().display());
         app.refresh_completions();
         assert!(app.completions.iter().any(|c| c.ends_with("usr/")));
+    }
+
+    #[test]
+    fn inject_completion_starts_in_the_home_folder() {
+        let mut temp = safe_app("transfer-home");
+        let app = &mut temp.app;
+        app.inject_input.clear();
+        let start = app.inject_completion_input();
+        let expected = home_dir().unwrap_or_else(|| app.work_dir());
+        assert_eq!(start, format!("{}/", expected.display()));
+
+        // once something is typed, that segment is used instead
+        app.inject_input = "/tmp/so".into();
+        assert_eq!(app.inject_completion_input(), "/tmp/so");
+    }
+
+    #[test]
+    fn completion_base_follows_the_screen() {
+        let mut temp = safe_app("transfer-base");
+        let app = &mut temp.app;
+        app.step = Step::ImportPath;
+        assert_eq!(app.completion_base(), app.vm_dir);
+        app.step = Step::InjectPaths;
+        assert_eq!(
+            app.completion_base(),
+            home_dir().unwrap_or_else(|| app.work_dir())
+        );
+        app.step = Step::ExtractDest;
+        assert_eq!(app.completion_base(), app.work_dir());
+    }
+
+    #[test]
+    fn typed_inject_segments_no_longer_resolve_against_the_cwd() {
+        let mut temp = safe_app("transfer-typed");
+        let app = &mut temp.app;
+        // a unique file that only exists in the working folder
+        let name = format!("silicon-box-only-in-cwd-{}", std::process::id());
+        std::fs::write(app.work_dir().join(&name), "").unwrap();
+        if home_dir().as_deref() == Some(app.work_dir().as_path()) {
+            return; // nothing to prove when both folders are the same
+        }
+        app.step = Step::InjectPaths;
+        app.inject_input = name.clone();
+        app.refresh_completions();
+        assert!(
+            !app.completions.iter().any(|c| c.ends_with(&name)),
+            "typed segments must browse the home folder, not the cwd"
+        );
     }
 
     #[test]

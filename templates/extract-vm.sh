@@ -41,6 +41,8 @@ fi
 
 mkdir -p "$DEST"
 DEST=$(cd "$DEST" && pwd)
+# QEMU's option parser splits on commas: double them for -virtfs
+DEST_QEMU=${DEST//,/,,}
 
 WORK=$(mktemp -d -t silicon-box-extract.XXXXXX)
 QPID=""
@@ -88,7 +90,7 @@ qemu-system-x86_64 \
   -append "console=ttyS0,115200 archisobasedir=arch archisosearchuuid=$UUID" \
   -netdev user,id=net0,ipv6=off \
   -device virtio-net-pci,netdev=net0 \
-  -virtfs local,path="$DEST",mount_tag=hostshare,security_model=none \
+  -virtfs local,path="$DEST_QEMU",mount_tag=hostshare,security_model=none \
   -display none \
   -monitor none \
   -fw_cfg name=opt/siliconbox/guest,file=$WORK/extract.sh \

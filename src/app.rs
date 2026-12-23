@@ -604,12 +604,18 @@ pub fn default_vm_dir() -> PathBuf {
     base.join("silicon-box").join("vms")
 }
 
-/// Where extracted files go by default: the user's home folder.
-pub fn default_extract_dest() -> String {
+/// The user's home folder, when the platform tells us.
+pub fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(|home| PathBuf::from(home).display().to_string())
-        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .filter(|home| !home.as_os_str().is_empty())
+}
+
+/// Where extracted files go by default: the user's home folder.
+pub fn default_extract_dest() -> String {
+    home_dir()
+        .map(|home| home.display().to_string())
         .unwrap_or_else(|| "extracted".to_string())
 }
 

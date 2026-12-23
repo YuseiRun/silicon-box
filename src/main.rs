@@ -112,14 +112,113 @@ fn run<B: ratatui::backend::Backend>(
             return Ok(());
         }
         if event::poll(Duration::from_millis(100))? {
-            match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
-                Event::Paste(text) => app.handle_paste(&text),
-                Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
-                    app.handle_mouse(mouse.column, mouse.row);
-                }
-                _ => {}
-            }
+            handle_event(app, event::read()?);
+        }
+    }
+}
+
+/// Forward one terminal event to the app.
+fn handle_event(app: &mut app::App, event: Event) {
+    match event {
+        Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
+        Event::Paste(text) => app.handle_paste(&text),
+        Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
+            app.handle_mouse(mouse.column, mouse.row);
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{
+        backend::TestBackend,
+        crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent},
+    };
+
+    fn temp_app() -> app::App {
+        let path = std::env::temp_dir().join(format!(
+            "silicon-box-main-test-{}-{:?}.db",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let registry = registry::Registry::open_at(&path).ok();
+        let mut app = app::App::with_registry(vec![], registry);
+        app.work_dir = Some(std::env::temp_dir());
+        app
+    }
+
+    #[test]
+    fn run_draws_once_and_stops_on_quit() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut app = temp_app();
+        app.quit = true;
+        run(&mut terminal, &mut app).unwrap();
+    }
+
+    #[test]
+    fn events_are_dispatched_to_the_app() {
+        let mut app = temp_app();
+
+        // a key press reaches the app (Esc on the start screen quits)
+        handle_event(
+            &mut app,
+            Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        );
+        assert!(app.quit);
+
+        // a key release is ignored
+        let mut app = temp_app();
+        let mut release = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        release.kind = KeyEventKind::Release;
+        handle_event(&mut app, Event::Key(release));
+        assert!(!app.quit);
+
+        // a paste replays as keystrokes: letters reach the app, \r and
+        // control characters are dropped
+        handle_event(&mut app, Event::Paste("a\r\x01b".into()));
+        assert!(!app.quit);
+
+        // a left click reaches the app (ignored outside the account screen)
+        handle_event(
+            &mut app,
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 1,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+
+        // a resize and a mouse move are ignored
+        handle_event(&mut app, Event::Resize(10, 10));
+        handle_event(
+            &mut app,
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 1,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+    }
+
+    #[test]
+    fn terminal_reset_clears_the_common_modes() {
+        // SGR, charset, scroll region, autowrap, cursor and mouse reporting
+        for escape in [
+            "\x1b[0m",
+            "\x1b(B",
+            "\x1b)B",
+            "\x1b[r",
+            "\x1b[?7h",
+            "\x1b[?25h",
+            "\x1b[?1000l",
+            "\x1b[?1006l",
+        ] {
+            assert!(TERMINAL_RESET.contains(escape), "{escape:?}");
         }
     }
 }

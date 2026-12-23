@@ -22,6 +22,9 @@ id -u @USERNAME@ >/dev/null 2>&1 || useradd -m -G wheel -s /bin/bash @USERNAME@
 printf '%s:%s\n' @USERNAME@ @PASSWORD_Q@ | chpasswd
 echo '@USERNAME@ ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/10-@USERNAME@
 chmod 440 /etc/sudoers.d/10-@USERNAME@
+# default destination for files injected from the host
+mkdir -p /home/@USERNAME@/inbox
+chown @USERNAME@: /home/@USERNAME@/inbox
 
 @NETWORK_SETUP@
 @WIRELESS_SETUP@

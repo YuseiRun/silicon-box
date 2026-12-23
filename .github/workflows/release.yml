@@ -85,12 +85,13 @@ jobs:
           - os: ubuntu-latest
             build: ./build-scripts/build-linux.sh
             files: dist/silicon-box-linux-*
-          - os: macos-latest
-            build: ./build-scripts/build-macos.sh
-            files: dist/silicon-box-macos-*
-          - os: windows-latest
-            build: powershell -NoProfile -ExecutionPolicy Bypass -File ./build-scripts/build-windows.ps1
-            files: dist/silicon-box-windows-*.exe
+          # macOS and Windows builds are paused - uncomment to build them again
+          # - os: macos-latest
+          #   build: ./build-scripts/build-macos.sh
+          #   files: dist/silicon-box-macos-*
+          # - os: windows-latest
+          #   build: powershell -NoProfile -ExecutionPolicy Bypass -File ./build-scripts/build-windows.ps1
+          #   files: dist/silicon-box-windows-*.exe
     steps:
       - uses: actions/checkout@v4
         with:

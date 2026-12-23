@@ -713,9 +713,11 @@ pub fn generate_inject(
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_default();
 
+        // QEMU's option parser splits on commas: a comma in the shared
+        // folder path must be doubled to reach QEMU as one comma
         virtfs.push_str(&format!(
             "  -virtfs local,path={},mount_tag=src{index},security_model=none \\\n",
-            shell_quote(&parent.display().to_string())
+            shell_quote(&parent.display().to_string().replace(',', ",,"))
         ));
         mounts.push_str(&format!(
             "mkdir -p /src{index}\nmount -t 9p -o trans=virtio,version=9p2000.L src{index} /src{index}\n"
@@ -1325,6 +1327,9 @@ mod tests {
         ] {
             assert!(!install.contains(placeholder), "leftover {placeholder}");
         }
+        // the inbox of the VM user exists right after the install
+        assert!(install.contains("mkdir -p /home/opencode/inbox"));
+        assert!(install.contains("chown opencode: /home/opencode/inbox"));
 
         let check = |name: &str, content: &str, program: &str, args: &[&str]| {
             let path = dir.join(name);
@@ -1467,6 +1472,54 @@ mod tests {
         let install = fs::read_to_string(dir.join("install-vm.sh")).unwrap();
         assert!(!install.contains(" vim"));
         assert!(!install.contains("neovim"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn shared_paths_survive_the_qemu_option_parser() {
+        let dir = out_dir("comma");
+        let iso = dir.join("isos");
+        // a folder whose name has a comma and a space
+        let shared = dir.join("my, shared");
+        fs::create_dir_all(&shared).unwrap();
+        let item = shared.join("file.txt");
+        fs::write(&item, "hi").unwrap();
+
+        generate_inject(
+            "vm.qcow2",
+            &[item.display().to_string()],
+            "/home/sibox/inbox",
+            &iso,
+            &dir,
+        )
+        .unwrap();
+        let script = fs::read_to_string(dir.join("inject-vm.sh")).unwrap();
+        let virtfs = script
+            .lines()
+            .find(|line| line.contains("-virtfs local"))
+            .unwrap();
+        // the comma is doubled for QEMU
+        assert!(virtfs.contains("my,, shared"), "{virtfs}");
+        assert!(virtfs.trim_end().ends_with('\\'), "{virtfs}");
+        // and the continuation is not glued to the next option
+        assert!(!script.contains("\\  -fw_cfg"), "broken line continuation");
+        assert!(script.contains("\n  -fw_cfg name=opt/siliconbox/guest"));
+
+        let dest = dir.join("out, dir");
+        fs::create_dir_all(&dest).unwrap();
+        generate_extract(
+            "vm.qcow2",
+            "/etc",
+            &dest,
+            DEFAULT_EXTRACT_COMMAND,
+            &iso,
+            &dir,
+        )
+        .unwrap();
+        let script = fs::read_to_string(dir.join("extract-vm.sh")).unwrap();
+        assert!(script.contains("DEST_QEMU=${DEST//,/,,}"));
+        assert!(script.contains("path=\"$DEST_QEMU\""));
+
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1722,6 +1775,19 @@ mod tests {
                 shell_quote(&iso.display().to_string())
             )));
             assert!(!script.contains("@ISO_DIR@"));
+            // any script that boots QEMU does it headless, without a window
+            if script.contains("qemu-system-x86_64") {
+                assert!(
+                    script.contains("-display none"),
+                    "{} opens a QEMU window",
+                    file.display()
+                );
+                assert!(
+                    script.contains("-monitor none"),
+                    "{} has a monitor",
+                    file.display()
+                );
+            }
         }
         fs::remove_dir_all(&dir).unwrap();
     }

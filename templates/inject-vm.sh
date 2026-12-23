@@ -79,7 +79,10 @@ qemu-system-x86_64 \
   -kernel "$KERNEL" \
   -initrd "$INITRD" \
   -append "console=ttyS0,115200 archisobasedir=arch archisosearchuuid=$UUID" \
-@VIRTFS@  -fw_cfg name=opt/siliconbox/guest,file=$WORK/inject.sh \
+@VIRTFS@
+  -display none \
+  -monitor none \
+  -fw_cfg name=opt/siliconbox/guest,file=$WORK/inject.sh \
   -serial pipe:$WORK/serial &
 QPID=$!
 

@@ -11,7 +11,8 @@ use ratatui::{
 use crate::{
     app::{
         ACCOUNT_FIELDS, App, DEFAULT_EXTRACT_COMMAND, DEFAULT_KEYS, DiskVerdict, Editor,
-        INITIAL_DISK, INITIAL_RAM, Job, NetMode, Step, SudoMode, UsbRuleAction, default_vm_dir,
+        INITIAL_DISK, INITIAL_RAM, Job, NetMode, Step, SudoMode, UsbRuleAction,
+        default_extract_dest, default_vm_dir,
     },
     generate,
     input::{Mode, TextInput},
@@ -813,6 +814,8 @@ fn draw_defaults(frame: &mut Frame, app: &App, area: Rect) {
                 DEFAULT_EXTRACT_COMMAND.to_string()
             } else if index == 8 && value.is_empty() {
                 generate::default_iso_dir().display().to_string()
+            } else if index == 9 && value.is_empty() {
+                default_extract_dest()
             } else if value.is_empty() {
                 "(not set)".to_string()
             } else {
@@ -1324,6 +1327,12 @@ fn draw_extract_path(frame: &mut Frame, app: &App, area: Rect) {
             lines.push(Line::from(Span::styled(
                 format!("  {line}"),
                 Style::default().fg(theme::theme().error),
+            )));
+        }
+        if let Some(path) = &app.install_log_saved {
+            lines.push(Line::from(Span::styled(
+                format!("Full log saved to {}", path.display()),
+                dim(),
             )));
         }
     }
@@ -2692,16 +2701,45 @@ fn draw_installing(frame: &mut Frame, app: &App, area: Rect) {
         .iter()
         .map(|line| Line::from(Span::styled(line.clone(), dim())))
         .collect();
+    let stoppable = app
+        .install
+        .as_ref()
+        .is_some_and(|state| matches!(state.job, Job::Extract | Job::Inject));
     frame.render_widget(
         Paragraph::new(log_lines).block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(dim())
-                .title(" Log "),
+                .title(if stoppable {
+                    " Log (k: stop) "
+                } else {
+                    " Log "
+                }),
         ),
         rows[2],
     );
+
+    if app.quit_confirm {
+        let operation = app
+            .install
+            .as_ref()
+            .map(|state| state.job.operation())
+            .unwrap_or("a VM task");
+        draw_toast(
+            frame,
+            area,
+            "Quit?",
+            vec![
+                Line::from(format!("Silicon Box is currently executing: {operation}")),
+                Line::from("Press ctrl+c again to kill the current process and application"),
+            ],
+            Line::from(Span::styled(
+                "[Ctrl+C] kill and quit   [any other key] keep going",
+                dim(),
+            )),
+        );
+    }
 }
 
 fn draw_done(frame: &mut Frame, app: &App, area: Rect) {
@@ -3002,6 +3040,7 @@ mod tests {
             log: vec!["### [guest] pacstrap".into()],
             rx,
             result: None,
+            pid: Default::default(),
         });
         let text = render(&mut app);
         assert!(text.contains("Progress"));
@@ -3021,6 +3060,7 @@ mod tests {
             log: vec![],
             rx,
             result: Some(Ok(())),
+            pid: Default::default(),
         });
         let text = render(&mut app);
         assert!(text.contains("VM created successfully"));
@@ -3233,6 +3273,7 @@ mod tests {
             log: vec![],
             rx,
             result: Some(Ok(())),
+            pid: Default::default(),
         });
         app.iso_removal_prompt = Some(std::path::PathBuf::from(
             "/tmp/archlinux-x86_64.iso.old-2026.12.22",
@@ -3326,5 +3367,15 @@ mod tests {
         let hit = app.eye_hits[0].expect("password eye hitbox");
         app.handle_mouse(hit.x, hit.y);
         assert!(app.show_password);
+    }
+
+    #[test]
+    fn extract_screen_shows_the_saved_log() {
+        let mut app = app_at(Step::ExtractPath);
+        app.extract_tail = vec!["### EXTRACT_NO_SPACE need=10 available=1".into()];
+        app.install_log_saved = Some(std::path::PathBuf::from("/vms/drobo/drobo-extract.log"));
+        let text = render(&mut app);
+        assert!(text.contains("Last attempt:"));
+        assert!(text.contains("Full log saved to /vms/drobo/drobo-extract.log"));
     }
 }

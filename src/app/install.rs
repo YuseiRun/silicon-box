@@ -73,10 +73,15 @@ impl App {
                 self.reload_extractions();
                 self.extract_index = 0;
                 self.extract_input_focus = true;
-                self.error = Some(format!(
-                    "Could not extract at {}. Ask AI to extract it - this application cannot do it at this point.",
-                    self.extract_path
-                ));
+                self.error = Some(match self.extract_failure_reason() {
+                    Some(reason) => {
+                        format!("Could not extract at {}: {reason}.", self.extract_path)
+                    }
+                    None => format!(
+                        "Could not extract at {}. Ask AI to extract it - this application cannot do it at this point.",
+                        self.extract_path
+                    ),
+                });
                 self.step = Step::ExtractPath;
                 return;
             }
@@ -163,6 +168,36 @@ impl App {
         }
     }
 
+    /// What the guest said about a failed extraction, when it said
+    /// something specific (`### EXTRACT_MISSING`, `### EXTRACT_NO_SPACE`).
+    fn extract_failure_reason(&self) -> Option<String> {
+        let log = &self.install.as_ref()?.log;
+        for line in log.iter().rev() {
+            if let Some(path) = line.strip_prefix("### EXTRACT_MISSING ") {
+                // the guest sees the VM disk mounted under /mnt
+                let path = path.strip_prefix("/mnt").unwrap_or(path);
+                return Some(format!("not found inside the VM: {path}"));
+            }
+            if let Some(rest) = line.strip_prefix("### EXTRACT_NO_SPACE ") {
+                let mut need = None;
+                let mut available = None;
+                for part in rest.split_whitespace() {
+                    match part.split_once('=') {
+                        Some(("need", value)) => need = Some(human_gib(value)),
+                        Some(("available", value)) => available = Some(human_gib(value)),
+                        _ => {}
+                    }
+                }
+                return Some(format!(
+                    "it needs {} but only {} are free",
+                    need.unwrap_or_else(|| "?".into()),
+                    available.unwrap_or_else(|| "?".into())
+                ));
+            }
+        }
+        None
+    }
+
     /// The finished job's whole log, ending with the error when it failed.
     fn job_log(state: &InstallState) -> String {
         let mut text = state.log.join("\n");
@@ -213,6 +248,14 @@ impl App {
             Err(err) => self.error = Some(format!("failed to run the VM: {err}")),
         }
         self.refresh_vms();
+    }
+}
+
+/// Bytes as "1.5 GiB" (the raw text when it does not parse).
+fn human_gib(bytes: &str) -> String {
+    match bytes.parse::<u64>() {
+        Ok(bytes) => format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64),
+        Err(_) => bytes.to_string(),
     }
 }
 
@@ -429,6 +472,48 @@ mod tests {
         let saved = app.install_log_saved.clone().unwrap();
         assert_eq!(saved, temp.dir.join("vm-extract-1.log"));
         assert!(std::fs::read_to_string(&saved).unwrap().contains("second"));
+    }
+
+    #[test]
+    fn extract_failure_explains_the_reason() {
+        let mut temp = temp_app("install-extract-reason");
+        let app = &mut temp.app;
+        app.extract_path = "/home/sibox/file.txt".into();
+        app.step = Step::Installing;
+
+        let tx = start_fake(app, Job::Extract);
+        tx.send(InstallMsg::Line(
+            "### EXTRACT_MISSING /mnt/home/sibox/file.txt".into(),
+        ))
+        .unwrap();
+        tx.send(InstallMsg::Done(Err("boom".into()))).unwrap();
+        app.poll_install();
+        assert_eq!(
+            app.error.as_deref(),
+            Some(
+                "Could not extract at /home/sibox/file.txt: not found inside the VM: /home/sibox/file.txt."
+            )
+        );
+
+        let tx = start_fake(app, Job::Extract);
+        tx.send(InstallMsg::Line(
+            "### EXTRACT_NO_SPACE need=2147483648 available=1073741824".into(),
+        ))
+        .unwrap();
+        tx.send(InstallMsg::Done(Err("boom".into()))).unwrap();
+        app.poll_install();
+        assert_eq!(
+            app.error.as_deref(),
+            Some(
+                "Could not extract at /home/sibox/file.txt: it needs 2.0 GiB but only 1.0 GiB are free."
+            )
+        );
+
+        // nothing specific in the log: the generic message stays
+        let tx = start_fake(app, Job::Extract);
+        tx.send(InstallMsg::Done(Err("boom".into()))).unwrap();
+        app.poll_install();
+        assert!(app.error.as_deref().unwrap().contains("Ask AI"));
     }
 
     #[test]

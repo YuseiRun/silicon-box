@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use rusqlite::{params, Connection};
+use rusqlite::{Connection, params};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VmRecord {

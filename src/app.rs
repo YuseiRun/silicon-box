@@ -12,7 +12,7 @@ use ratatui::{
 };
 
 use crate::{
-    disk, generate,
+    disk, generate, host,
     input::{Mode, Outcome, TextInput},
     packages, profiles, registry, theme,
     usb::UsbDevice,
@@ -47,17 +47,21 @@ pub enum Step {
     UsbAsk,
     UsbSelect,
     Account,
+    GitAsk,
     GuiAsk,
     EditorAsk,
     ToolSelect,
     ToolAdd,
     Packages,
+    CacheAsk,
     FileName,
     Nickname,
     Confirm,
     ExpandSize,
     EditMenu,
     EditUsb,
+    /// password prompt for installing/removing the USB udev rule
+    UsbSudo,
     EditNet,
     EditMemory,
     EditNickname,
@@ -159,6 +163,38 @@ impl NetMode {
     }
 }
 
+/// What the udev rule for a VM's USB devices needs: (re)install or remove.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsbRuleAction {
+    Install,
+    Remove,
+}
+
+/// How the helper is started: directly as root, via cached sudo, or with a
+/// password typed into the prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SudoMode {
+    Root,
+    Cached,
+    Password,
+}
+
+/// The USB udev rule waiting for the sudo answer.
+#[derive(Clone, Debug)]
+pub struct UsbRulePrompt {
+    pub helper: PathBuf,
+    /// /etc/udev/rules.d/99-silicon-box-<nickname>.rules
+    pub link: PathBuf,
+    pub count: usize,
+    pub action: UsbRuleAction,
+    pub mode: SudoMode,
+    /// masked sudo password, cleared after every attempt
+    pub password: TextInput,
+    pub error: Option<String>,
+    /// escalation program ("sudo"; tests point it at a fake script)
+    pub sudo: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct InjectItem {
     pub path: String,
@@ -186,6 +222,9 @@ pub const INITIAL_DISK: &str = "10";
 pub const INITIAL_RAM: &str = "4";
 pub const INITIAL_USER: &str = "sibox";
 pub const INITIAL_PASSWORD: &str = "";
+
+/// Entries in the Settings menu (see `draw_settings`).
+pub const SETTINGS_ITEMS: usize = 8;
 
 /// Built-in extract command; `$SRC`, `$OUT`, `$IMAGE_NAME` and
 /// `$EXTRACT_PATH` are exported in the appliance.
@@ -229,6 +268,35 @@ pub struct ProfileConflict {
     pub name: String,
     pub existing: i64,
     pub seed: ProfileSeed,
+}
+
+/// What to do with a requested VM disk size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskVerdict {
+    Ok,
+    /// fits, but above the recommended half of the free space: ask first
+    Tight,
+    /// does not fit on this machine at all
+    TooLarge,
+}
+
+/// Highest disk size recommended for the free space: half of it,
+/// keeping 1 GiB for the host.
+pub fn recommended_disk_gib(available: u64) -> u64 {
+    available.saturating_sub(1) / 2
+}
+
+/// Judge a disk size against the free space. A VM is never allowed to
+/// take more than what is free; above half (minus 1 GiB) it is only a
+/// warning because the user may know what they are doing.
+pub fn disk_guard(available: u64, requested: u64) -> DiskVerdict {
+    if requested > available {
+        DiskVerdict::TooLarge
+    } else if requested.saturating_mul(2) > available.saturating_sub(1) {
+        DiskVerdict::Tight
+    } else {
+        DiskVerdict::Ok
+    }
 }
 
 /// Install stages, in order; the installer output is mapped onto these.
@@ -568,6 +636,12 @@ pub struct App {
     pub scripts: Vec<String>,
     pub script_cursor: usize,
     pub settings_index: usize,
+    /// min or recommended stats used for the language presets
+    pub stats_mode: profiles::Variant,
+    /// total RAM of this computer in GiB, when it can be detected
+    pub system_ram_gib: Option<u64>,
+    /// RAM value waiting for the "above 50% of host RAM" y/n answer
+    pub ram_confirm: Option<u64>,
     pub defaults_index: usize,
     /// profile whose defaults are being edited (None = Generic Default)
     pub defaults_profile: Option<i64>,
@@ -590,6 +664,10 @@ pub struct App {
     pub expand_input: String,
     pub disk_input: String,
     pub disk_gib: Option<u64>,
+    /// free space (GiB) on the VM folder's filesystem, when detected
+    pub free_disk_gib: Option<u64>,
+    /// disk size waiting for the "less than 1 GiB left" y/n answer
+    pub storage_confirm: Option<u64>,
     pub memory_input: String,
     pub memory_gib: Option<u64>,
     pub net_index: usize,
@@ -597,15 +675,31 @@ pub struct App {
     pub usb_selected: Vec<bool>,
     pub usb_cursor: usize,
     pub want_usb: bool,
+    /// udev rule install/remove waiting for the sudo password
+    pub usb_prompt: Option<UsbRulePrompt>,
     pub username: TextInput,
     pub password: TextInput,
     pub root_password: TextInput,
     pub autologin: bool,
+    /// git was requested for the VM
+    pub git: bool,
+    /// import the host's global git config
+    pub git_import_config: bool,
+    /// the "import your config?" question is showing
+    pub git_config_prompt: bool,
+    /// the host's global git config, ready to be written into the VM
+    pub git_config: Option<String>,
+    /// the config could not be read: warn instead of failing
+    pub git_config_warning: Option<String>,
     /// installing GUI tooling (weston + mesa)
     pub gui: bool,
     pub account_field: usize,
     pub packages_input: String,
     pub packages: Vec<packages::PackageCheck>,
+    /// clean the unused yay/pacman cache after installing
+    pub clean_cache: bool,
+    /// the cache question was answered "don't ask again"
+    pub cache_prompt_skip: bool,
     pub tools: Vec<ToolOption>,
     pub tool_index: usize,
     /// background pacman/AUR check for the tool list
@@ -683,6 +777,17 @@ impl App {
         let username = get("default_user").unwrap_or_else(|| INITIAL_USER.to_string());
         let password = get("default_password").unwrap_or_else(|| INITIAL_PASSWORD.to_string());
         let packages_input = get("default_packages").unwrap_or_default();
+        let stats_mode = get("stats_mode")
+            .map(|value| match value.as_str() {
+                "recommended" => profiles::Variant::Recommended,
+                _ => profiles::Variant::Min,
+            })
+            .unwrap_or(profiles::Variant::Min);
+        let cache_prompt_skip = get("cache_cleanup_skip")
+            .map(|value| value == "1")
+            .unwrap_or(false);
+        let system_ram_gib = host::total_ram_gib();
+        let free_disk_gib = host::free_disk_gib(&vm_dir);
         let iso_dir = registry
             .as_ref()
             .and_then(|registry| registry.iso_dir())
@@ -733,6 +838,9 @@ impl App {
             scripts: Vec::new(),
             script_cursor: 0,
             settings_index: 0,
+            stats_mode,
+            system_ram_gib,
+            ram_confirm: None,
             defaults_index: 0,
             defaults_profile: None,
             profiles,
@@ -750,6 +858,8 @@ impl App {
             expand_input: String::new(),
             disk_input,
             disk_gib: None,
+            free_disk_gib,
+            storage_confirm: None,
             memory_input,
             memory_gib: None,
             net_index: 1, // Internet only
@@ -757,14 +867,22 @@ impl App {
             usb_selected,
             usb_cursor: 0,
             want_usb: false,
+            usb_prompt: None,
             username: TextInput::new(&username),
             password: TextInput::new(&password),
             root_password: TextInput::new(&password),
             autologin: true,
+            git: false,
+            git_import_config: false,
+            git_config_prompt: false,
+            git_config: None,
+            git_config_warning: None,
             gui: false,
             account_field: 0,
             packages_input,
             packages: Vec::new(),
+            clean_cache: true,
+            cache_prompt_skip,
             tools: Vec::new(),
             tool_index: 0,
             tools_loading: false,
@@ -921,6 +1039,14 @@ impl App {
                 self.iso_local_date = self
                     .local_iso()
                     .and_then(|path| generate::iso_build_date(&path));
+            }
+            if success && finished_job == Some(Job::Install) {
+                let count = self.selected_usb_count();
+                if count > 0 {
+                    let out = self.wizard_vm_dir();
+                    let nickname = self.vm_file_stem();
+                    self.ask_usb_rule(&out, &nickname, count);
+                }
             }
         }
     }
@@ -1120,7 +1246,8 @@ impl App {
             | Step::ProfileName
             | Step::ImportPath
             | Step::ExtractPath
-            | Step::ExtractDest => Mode::Insert,
+            | Step::ExtractDest
+            | Step::UsbSudo => Mode::Insert,
             _ => Mode::Normal,
         }
     }
@@ -1147,6 +1274,9 @@ impl App {
                 }),
             disk_name: self.wizard_disk_name(),
             iso_dir: self.iso_dir.clone(),
+            git: self.git,
+            git_config: self.git_config.clone(),
+            clean_cache: self.clean_cache,
         };
         let selected = self.selected_usbs();
         generate::generate(&options, &selected, out)
@@ -1259,8 +1389,18 @@ impl App {
         self.selected_vm = None;
         self.confirm_remove = None;
         self.found_vm = None;
+        let rule_link = disk
+            .as_ref()
+            .and_then(|path| path.file_stem())
+            .map(|stem| generate::usb_rule_dest(&stem.to_string_lossy()));
         self.notice = Some(if self.delete_files {
-            "VM and its files deleted.".to_string()
+            match rule_link {
+                Some(link) if link.symlink_metadata().is_ok() => format!(
+                    "VM and its files deleted. Its udev rule is dangling now - remove it with: sudo rm {} && sudo udevadm control --reload-rules",
+                    link.display()
+                ),
+                _ => "VM and its files deleted.".to_string(),
+            }
         } else {
             "VM removed from the list (the files stay on disk).".to_string()
         });
@@ -1308,12 +1448,10 @@ impl App {
 
     /// Re-fill the wizard fields from the profile chosen for this VM.
     fn apply_profile_to_wizard(&mut self) {
-        self.disk_input = self
-            .profile_value("default_disk")
-            .unwrap_or_else(|| INITIAL_DISK.to_string());
-        self.memory_input = self
-            .profile_value("default_ram")
-            .unwrap_or_else(|| INITIAL_RAM.to_string());
+        let (disk, ram) = self.wizard_stats();
+        self.disk_input = disk;
+        self.memory_input = ram;
+        self.ram_confirm = None;
         let username = self
             .profile_value("default_user")
             .unwrap_or_else(|| INITIAL_USER.to_string());
@@ -1338,6 +1476,146 @@ impl App {
             .profile_value("extract_cmd_global")
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| DEFAULT_EXTRACT_COMMAND.to_string());
+        self.cap_disk_to_free_space();
+    }
+
+    fn refresh_free_disk(&mut self) {
+        self.free_disk_gib = host::free_disk_gib(&self.vm_dir);
+    }
+
+    /// Keep the suggested disk size under half of the free space.
+    fn cap_disk_to_free_space(&mut self) {
+        let Some(available) = self.free_disk_gib else {
+            return;
+        };
+        if let Ok(gib) = self.disk_input.parse::<u64>() {
+            if disk_guard(available, gib) != DiskVerdict::Ok {
+                self.disk_input = recommended_disk_gib(available).to_string();
+            }
+        }
+    }
+
+    /// Disk and RAM the wizard starts with: the chosen profile's values,
+    /// swapped to the min/recommended variant picked in Settings when the
+    /// profile is a language preset. A recommended value is never above
+    /// half the host RAM; a min above it is kept (it is the requirement)
+    /// and confirmed on the RAM screen.
+    fn wizard_stats(&self) -> (String, String) {
+        let mut disk = self
+            .profile_value("default_disk")
+            .unwrap_or_else(|| INITIAL_DISK.to_string());
+        let mut ram = self
+            .profile_value("default_ram")
+            .unwrap_or_else(|| INITIAL_RAM.to_string());
+        if let Some((language, variant)) = self
+            .wizard_profile
+            .and_then(|id| self.profile_name(id))
+            .and_then(|name| profiles::preset_variant(&name))
+        {
+            if variant != self.stats_mode {
+                if let Some((other_disk, other_ram)) =
+                    self.counterpart_stats(language, self.stats_mode)
+                {
+                    disk = other_disk;
+                    ram = other_ram;
+                }
+            }
+        }
+        if self.stats_mode == profiles::Variant::Recommended {
+            if let Some(half) = self.half_ram() {
+                if self.selected_min_ram().unwrap_or(0) <= half {
+                    if let Ok(gib) = ram.parse::<u64>() {
+                        ram = gib.min(half).to_string();
+                    }
+                }
+            }
+        }
+        (disk, ram)
+    }
+
+    /// Disk/RAM saved in the counterpart preset profile, falling back to
+    /// the built-in table.
+    fn counterpart_stats(
+        &self,
+        language: &str,
+        variant: profiles::Variant,
+    ) -> Option<(String, String)> {
+        let preset = profiles::preset_stats(language, variant)?;
+        let saved = self
+            .profiles
+            .iter()
+            .find(|profile| {
+                profile
+                    .name
+                    .eq_ignore_ascii_case(&profiles::preset_name(language, variant))
+            })
+            .and_then(|profile| {
+                let registry = self.registry.as_ref()?;
+                Some((
+                    registry.profile_setting(profile.id, "default_disk"),
+                    registry.profile_setting(profile.id, "default_ram"),
+                ))
+            });
+        let (saved_disk, saved_ram) = saved.unwrap_or((None, None));
+        Some((
+            saved_disk.unwrap_or_else(|| preset.disk.to_string()),
+            saved_ram.unwrap_or_else(|| preset.ram.to_string()),
+        ))
+    }
+
+    /// Minimum RAM (GiB) the selected profile is designed for.
+    pub fn selected_min_ram(&self) -> Option<u64> {
+        if let Some((language, _)) = self
+            .wizard_profile
+            .and_then(|id| self.profile_name(id))
+            .and_then(|name| profiles::preset_variant(&name))
+        {
+            return profiles::preset_stats(language, profiles::Variant::Min)
+                .and_then(|preset| preset.ram.parse().ok());
+        }
+        self.profile_value("default_ram")
+            .and_then(|value| value.parse().ok())
+    }
+
+    /// Half of this computer's RAM, when it can be detected.
+    pub fn half_ram(&self) -> Option<u64> {
+        self.system_ram_gib.map(host::ram_limit_gib)
+    }
+
+    /// Whether this much RAM would take more than half of the host.
+    pub fn ram_above_half(&self, gib: u64) -> bool {
+        self.half_ram().is_some_and(|half| gib > half)
+    }
+
+    /// Whether this much RAM would leave the host without usable memory.
+    pub fn ram_exceeds_host(&self, gib: u64) -> bool {
+        self.system_ram_gib.is_some_and(|total| gib >= total)
+    }
+
+    fn ram_too_large_message(&self, gib: u64) -> String {
+        format!(
+            "This VM needs {gib} GiB of RAM but this computer has {} GiB - you will need to move to a new machine for this configuration.",
+            self.system_ram_gib.unwrap_or_default()
+        )
+    }
+
+    /// What the free space says about the current disk input.
+    pub fn disk_verdict(&self) -> Option<DiskVerdict> {
+        let available = self.free_disk_gib?;
+        let gib = self.disk_input.parse::<u64>().ok()?;
+        Some(disk_guard(available, gib))
+    }
+
+    /// Free space that would be left after the current disk input.
+    pub fn disk_left_gib(&self) -> Option<u64> {
+        let available = self.free_disk_gib?;
+        let gib = self.disk_input.parse::<u64>().ok()?;
+        Some(available.saturating_sub(gib))
+    }
+
+    /// Highest disk size recommended for the free space.
+    pub fn recommended_disk(&self) -> Option<u64> {
+        self.free_disk_gib.map(recommended_disk_gib)
     }
 
     fn reset_defaults(&mut self) {
@@ -1495,6 +1773,7 @@ impl App {
 
     fn start_new_vm(&mut self) {
         self.error = None;
+        self.refresh_free_disk();
         if self.profiles.is_empty() {
             self.wizard_profile = None;
             self.apply_profile_to_wizard();
@@ -1891,6 +2170,24 @@ impl App {
         }
     }
 
+    fn toggle_stats_mode(&mut self) {
+        self.stats_mode = self.stats_mode.toggled();
+        if let Some(registry) = &self.registry {
+            let _ = registry.set_setting("stats_mode", self.stats_mode.label());
+        }
+    }
+
+    fn toggle_cache_prompt(&mut self) {
+        self.cache_prompt_skip = !self.cache_prompt_skip;
+        if let Some(registry) = &self.registry {
+            if self.cache_prompt_skip {
+                let _ = registry.set_setting("cache_cleanup_skip", "1");
+            } else {
+                let _ = registry.remove_setting("cache_cleanup_skip");
+            }
+        }
+    }
+
     fn toggle_vim_mode(&mut self) {
         self.vim_mode = !self.vim_mode;
         if let Some(registry) = &self.registry {
@@ -2196,23 +2493,100 @@ impl App {
 
     fn apply_usb_edit(&mut self) {
         let out = cwd();
+        self.apply_usb_edit_in(&out);
+    }
+
+    /// Save the USB selection into the launch script and the udev rule, then
+    /// ask for sudo (or finish with a notice when there is nothing to do).
+    fn apply_usb_edit_in(&mut self, out: &Path) {
         let usbs = self.selected_usbs();
         let count = usbs.len();
-        match generate::write_run_script(
-            &out,
+        let nickname = sanitize_stem(self.vm_disk_name().trim_end_matches(".qcow2"));
+        let result = generate::write_run_script(
+            out,
             &self.script_name,
             self.net_mode(),
             &usbs,
             &self.vm_disk_name(),
             self.memory_gib.unwrap_or(4),
-        ) {
+        )
+        .and_then(|path| {
+            generate::write_usb_rules(out, &nickname, &usbs)?;
+            Ok(path)
+        });
+        match result {
             Ok(path) => {
                 self.generated = Some(vec![path]);
-                self.notice = Some(format!("USB passthrough updated: {count} device(s)."));
                 self.error = None;
-                self.step = Step::Done;
+                self.ask_usb_rule(out, &nickname, count);
             }
             Err(err) => self.error = Some(format!("failed to update run-vm.sh: {err}")),
+        }
+    }
+
+    /// Open the sudo prompt when the udev rule has to change, otherwise show
+    /// the manual command and go to Done.
+    fn ask_usb_rule(&mut self, out: &Path, nickname: &str, count: usize) {
+        let link = generate::usb_rule_dest(nickname);
+        let Some(action) = usb_rule_action(count, link.symlink_metadata().is_ok()) else {
+            self.notice = Some(usb_notice(out, count));
+            self.step = Step::Done;
+            return;
+        };
+        self.usb_prompt = Some(UsbRulePrompt {
+            helper: out.join(generate::USB_HELPER),
+            link,
+            count,
+            action,
+            mode: sudo_mode(is_root(), sudo_cached(SUDO)),
+            password: TextInput::new(""),
+            error: None,
+            sudo: SUDO.to_string(),
+        });
+        self.step = Step::UsbSudo;
+    }
+
+    fn handle_usb_sudo_key(&mut self, key: KeyEvent) {
+        let outcome = match self.usb_prompt.as_mut() {
+            Some(prompt) => prompt.password.handle(key, false),
+            None => Outcome::Cancel,
+        };
+        match outcome {
+            Outcome::Submit => self.run_usb_prompt(),
+            Outcome::Cancel => {
+                let skipped = self.usb_prompt.take().map(|prompt| match prompt.action {
+                    UsbRuleAction::Remove => format!(
+                        "USB rule not removed. Run \"sudo {} --remove\" later.",
+                        prompt.helper.display()
+                    ),
+                    UsbRuleAction::Install => format!(
+                        "USB rule not changed. Run \"sudo {}\" later.",
+                        prompt.helper.display()
+                    ),
+                });
+                self.notice = skipped.or_else(|| Some("USB rule not changed.".into()));
+                self.step = Step::Done;
+            }
+            Outcome::Handled => {}
+        }
+    }
+
+    fn run_usb_prompt(&mut self) {
+        let outcome = match self.usb_prompt.as_mut() {
+            Some(prompt) => prompt.execute(),
+            None => return,
+        };
+        match outcome {
+            Ok(notice) => {
+                self.usb_prompt = None;
+                self.notice = Some(notice);
+                self.step = Step::Done;
+            }
+            Err(err) => {
+                if let Some(prompt) = self.usb_prompt.as_mut() {
+                    prompt.error = Some(err);
+                }
+            }
         }
     }
 
@@ -2307,10 +2681,11 @@ impl App {
 
             Step::Settings => match code {
                 KeyCode::Up | KeyCode::Char('k') => {
-                    self.settings_index = (self.settings_index + 5) % 6;
+                    self.settings_index =
+                        (self.settings_index + SETTINGS_ITEMS - 1) % SETTINGS_ITEMS;
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    self.settings_index = (self.settings_index + 1) % 6;
+                    self.settings_index = (self.settings_index + 1) % SETTINGS_ITEMS;
                 }
                 KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Char('l') => {
                     match self.settings_index {
@@ -2323,18 +2698,20 @@ impl App {
                             self.error = None;
                             self.step = Step::Profiles;
                         }
-                        1 => {
+                        1 => self.toggle_stats_mode(),
+                        2 => self.toggle_cache_prompt(),
+                        3 => {
                             self.refresh_updates();
                             self.error = None;
                             self.notice = None;
                             self.step = Step::Updates;
                         }
-                        2 => {
+                        4 => {
                             self.theme_saved = self.theme_index;
                             self.step = Step::Themes;
                         }
-                        3 => self.toggle_vim_mode(),
-                        4 => self.toggle_banner(),
+                        5 => self.toggle_vim_mode(),
+                        6 => self.toggle_banner(),
                         _ => self.step = Step::Start,
                     }
                 }
@@ -2859,27 +3236,52 @@ impl App {
             },
 
             Step::RamSize => match code {
+                KeyCode::Char('y') | KeyCode::Char('Y') if self.ram_confirm.is_some() => {
+                    self.memory_gib = self.ram_confirm.take();
+                    self.error = None;
+                    self.step = Step::Network;
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') if self.ram_confirm.is_some() => {
+                    self.ram_confirm = None;
+                    self.error = None;
+                }
                 KeyCode::Char('u') if ctrl => {
                     self.memory_input.clear();
+                    self.ram_confirm = None;
                     self.error = None;
                 }
                 KeyCode::Char(c) if c.is_ascii_digit() => {
                     self.memory_input.push(c);
+                    self.ram_confirm = None;
                     self.error = None;
                 }
                 KeyCode::Backspace => {
                     self.memory_input.pop();
+                    self.ram_confirm = None;
                     self.error = None;
                 }
                 KeyCode::Enter => match self.memory_input.parse::<u64>() {
                     Ok(gib) if (1..=128).contains(&gib) => {
-                        self.memory_gib = Some(gib);
-                        self.error = None;
-                        self.step = Step::Network;
+                        if self.ram_exceeds_host(gib) {
+                            self.error = Some(self.ram_too_large_message(gib));
+                        } else if self.ram_above_half(gib) {
+                            self.ram_confirm = Some(gib);
+                            self.error = None;
+                        } else {
+                            self.memory_gib = Some(gib);
+                            self.error = None;
+                            self.step = Step::Network;
+                        }
                     }
                     _ => self.error = Some("Enter a whole number of GiB for RAM (1-128).".into()),
                 },
-                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::DiskSize,
+                KeyCode::Esc | KeyCode::Char('h') => {
+                    if self.ram_confirm.is_some() {
+                        self.ram_confirm = None;
+                    } else {
+                        self.step = Step::DiskSize;
+                    }
+                }
                 _ => {}
             },
 
@@ -2952,26 +3354,50 @@ impl App {
             },
 
             Step::EditMemory => match code {
+                KeyCode::Char('y') | KeyCode::Char('Y') if self.ram_confirm.is_some() => {
+                    self.memory_gib = self.ram_confirm.take();
+                    self.apply_memory_edit();
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') if self.ram_confirm.is_some() => {
+                    self.ram_confirm = None;
+                    self.error = None;
+                }
                 KeyCode::Char('u') if ctrl => {
                     self.memory_input.clear();
+                    self.ram_confirm = None;
                     self.error = None;
                 }
                 KeyCode::Char(c) if c.is_ascii_digit() => {
                     self.memory_input.push(c);
+                    self.ram_confirm = None;
                     self.error = None;
                 }
                 KeyCode::Backspace => {
                     self.memory_input.pop();
+                    self.ram_confirm = None;
                     self.error = None;
                 }
                 KeyCode::Enter => match self.memory_input.parse::<u64>() {
                     Ok(gib) if (1..=128).contains(&gib) => {
-                        self.memory_gib = Some(gib);
-                        self.apply_memory_edit();
+                        if self.ram_exceeds_host(gib) {
+                            self.error = Some(self.ram_too_large_message(gib));
+                        } else if self.ram_above_half(gib) {
+                            self.ram_confirm = Some(gib);
+                            self.error = None;
+                        } else {
+                            self.memory_gib = Some(gib);
+                            self.apply_memory_edit();
+                        }
                     }
                     _ => self.error = Some("Enter a whole number of GiB for RAM (1-128).".into()),
                 },
-                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::EditMenu,
+                KeyCode::Esc | KeyCode::Char('h') => {
+                    if self.ram_confirm.is_some() {
+                        self.ram_confirm = None;
+                    } else {
+                        self.step = Step::EditMenu;
+                    }
+                }
                 _ => {}
             },
 
@@ -3001,6 +3427,7 @@ impl App {
                     2 => self.step = Step::EditNet,
                     3 => {
                         self.memory_input = self.memory_gib.unwrap_or(4).to_string();
+                        self.ram_confirm = None;
                         self.step = Step::EditMemory;
                     }
                     4 => {
@@ -3057,6 +3484,8 @@ impl App {
                 KeyCode::Esc | KeyCode::Char('h') => self.step = Step::EditMenu,
                 _ => {}
             },
+
+            Step::UsbSudo => self.handle_usb_sudo_key(key),
 
             Step::EditNet => match code {
                 KeyCode::Up | KeyCode::Char('k') => {
@@ -3134,30 +3563,68 @@ impl App {
             },
 
             Step::DiskSize => match code {
+                KeyCode::Char('y') | KeyCode::Char('Y') if self.storage_confirm.is_some() => {
+                    self.disk_gib = self.storage_confirm.take();
+                    self.ram_confirm = None;
+                    self.error = None;
+                    self.step = Step::RamSize;
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') if self.storage_confirm.is_some() => {
+                    self.storage_confirm = None;
+                    self.error = None;
+                }
                 KeyCode::Char('u') if ctrl => {
                     self.disk_input.clear();
+                    self.storage_confirm = None;
                     self.error = None;
                 }
                 KeyCode::Char(c) if c.is_ascii_digit() => {
                     self.disk_input.push(c);
+                    self.storage_confirm = None;
                     self.error = None;
                 }
                 KeyCode::Backspace => {
                     self.disk_input.pop();
+                    self.storage_confirm = None;
                     self.error = None;
                 }
                 KeyCode::Enter => match self.disk_input.parse::<u64>() {
                     Ok(gib) if gib >= 6 => {
-                        self.disk_gib = Some(gib);
-                        self.error = None;
-                        self.step = Step::RamSize;
+                        match self.free_disk_gib.map(|free| disk_guard(free, gib)) {
+                            Some(DiskVerdict::TooLarge) => {
+                                self.error = Some(format!(
+                                    "This VM needs {gib} GiB but only {} GiB are free - you will need to move to a new machine for this configuration.",
+                                    self.free_disk_gib.unwrap_or_default()
+                                ));
+                            }
+                            Some(DiskVerdict::Tight) => {
+                                self.storage_confirm = Some(gib);
+                                self.error = None;
+                            }
+                            _ => {
+                                self.disk_gib = Some(gib);
+                                self.ram_confirm = None;
+                                self.error = None;
+                                self.step = Step::RamSize;
+                            }
+                        }
                     }
                     _ => {
                         self.error =
                             Some("Enter a whole number of GiB, at least 6 (e.g. 10).".into())
                     }
                 },
-                KeyCode::Esc => self.quit = true,
+                KeyCode::Esc | KeyCode::Char('h') => {
+                    if self.storage_confirm.is_some() {
+                        self.storage_confirm = None;
+                    } else {
+                        self.step = if self.profiles.is_empty() {
+                            Step::Start
+                        } else {
+                            Step::ProfileSelect
+                        };
+                    }
+                }
                 _ => {}
             },
 
@@ -3174,7 +3641,7 @@ impl App {
                     self.error = None;
                     self.step = Step::UsbAsk;
                 }
-                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::DiskSize,
+                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::RamSize,
                 _ => {}
             },
 
@@ -3219,6 +3686,55 @@ impl App {
 
             Step::Account => self.handle_account_key(key),
 
+            Step::GitAsk => match code {
+                KeyCode::Char('y') | KeyCode::Char('Y') if self.git_config_prompt => {
+                    self.git_import_config = true;
+                    self.git_config = None;
+                    self.git_config_warning = None;
+                    match host::git_global_config() {
+                        Some((_, config)) if !config.trim().is_empty() => {
+                            self.git_config = Some(config);
+                        }
+                        _ => {
+                            self.git_import_config = false;
+                            self.git_config_warning =
+                                Some("Git config wasn't sent - use Inject to add it.".into());
+                        }
+                    }
+                    self.error = None;
+                    self.step = Step::GuiAsk;
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') if self.git_config_prompt => {
+                    self.git_import_config = false;
+                    self.git_config = None;
+                    self.git_config_warning = None;
+                    self.error = None;
+                    self.step = Step::GuiAsk;
+                }
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.git = true;
+                    self.git_config_prompt = true;
+                    self.error = None;
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.git = false;
+                    self.git_import_config = false;
+                    self.git_config_prompt = false;
+                    self.git_config = None;
+                    self.git_config_warning = None;
+                    self.error = None;
+                    self.step = Step::GuiAsk;
+                }
+                KeyCode::Esc | KeyCode::Char('h') => {
+                    if self.git_config_prompt {
+                        self.git_config_prompt = false;
+                    } else {
+                        self.step = Step::Account;
+                    }
+                }
+                _ => {}
+            },
+
             Step::GuiAsk => match code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
                     self.gui = true;
@@ -3229,7 +3745,7 @@ impl App {
                     self.step = Step::EditorAsk;
                 }
                 KeyCode::Esc | KeyCode::Char('h') => {
-                    self.step = Step::Account;
+                    self.step = Step::GitAsk;
                 }
                 _ => {}
             },
@@ -3264,7 +3780,7 @@ impl App {
                     self.step = Step::ToolAdd;
                 }
                 KeyCode::Enter | KeyCode::Char('l') => self.step = Step::Packages,
-                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::GuiAsk,
+                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::EditorAsk,
                 _ => {}
             },
 
@@ -3309,11 +3825,42 @@ impl App {
                             source: packages::Source::Unknown,
                         })
                         .collect();
-                    self.enter_filename_step();
+                    self.clean_cache = true;
+                    if self.cache_prompt_skip {
+                        self.enter_filename_step();
+                    } else {
+                        self.error = None;
+                        self.step = Step::CacheAsk;
+                    }
                 }
                 KeyCode::Esc | KeyCode::Char('h') => {
-                    self.step = Step::Account;
+                    self.step = Step::ToolSelect;
                 }
+                _ => {}
+            },
+
+            Step::CacheAsk => match code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.clean_cache = true;
+                    self.error = None;
+                    self.enter_filename_step();
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.clean_cache = false;
+                    self.error = None;
+                    self.enter_filename_step();
+                }
+                KeyCode::Char('d') | KeyCode::Char('D') => {
+                    // clean like the recommended answer and stop asking
+                    self.clean_cache = true;
+                    self.cache_prompt_skip = true;
+                    if let Some(registry) = &self.registry {
+                        let _ = registry.set_setting("cache_cleanup_skip", "1");
+                    }
+                    self.error = None;
+                    self.enter_filename_step();
+                }
+                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::Packages,
                 _ => {}
             },
 
@@ -3447,6 +3994,9 @@ impl App {
                         Ok(files) => {
                             self.generated = Some(files);
                             self.error = None;
+                            if self.selected_usb_count() > 0 {
+                                self.notice = Some(usb_notice(&out, self.selected_usb_count()));
+                            }
                             self.install_disk_existed = disk.exists();
                             self.install_log_saved = None;
                             self.confirm_delete_scripts = false;
@@ -3465,7 +4015,9 @@ impl App {
                         Ok(files) => {
                             self.generated = Some(files);
                             self.error = None;
-                            self.step = Step::Done;
+                            let count = self.selected_usb_count();
+                            let nickname = self.vm_file_stem();
+                            self.ask_usb_rule(&out, &nickname, count);
                         }
                         Err(err) => self.error = Some(err),
                     }
@@ -3605,7 +4157,12 @@ impl App {
                 KeyCode::Enter => match self.credentials_error() {
                     None => {
                         self.error = None;
-                        self.step = Step::GuiAsk;
+                        self.git = false;
+                        self.git_import_config = false;
+                        self.git_config_prompt = false;
+                        self.git_config = None;
+                        self.git_config_warning = None;
+                        self.step = Step::GitAsk;
                     }
                     Some((field, message)) => {
                         self.account_field = field;
@@ -3788,9 +4345,149 @@ fn unique_log_path(dir: &Path, base: &str) -> PathBuf {
     }
 }
 
+const SUDO: &str = "sudo";
+
+/// Which udev action the current USB selection needs, if any: install/update
+/// while devices are selected, remove once the list is empty (and installed).
+pub fn usb_rule_action(count: usize, link_exists: bool) -> Option<UsbRuleAction> {
+    if count > 0 {
+        Some(UsbRuleAction::Install)
+    } else if link_exists {
+        Some(UsbRuleAction::Remove)
+    } else {
+        None
+    }
+}
+
+/// How to escalate: root needs nothing, a cached sudo timestamp needs no
+/// password, otherwise the prompt asks for one.
+pub fn sudo_mode(root: bool, cached: bool) -> SudoMode {
+    if root {
+        SudoMode::Root
+    } else if cached {
+        SudoMode::Cached
+    } else {
+        SudoMode::Password
+    }
+}
+
+fn is_root() -> bool {
+    Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim() == "0")
+        .unwrap_or(false)
+}
+
+fn sudo_cached(sudo: &str) -> bool {
+    Command::new(sudo)
+        .args(["-n", "true"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+/// argv used to run the helper: (program, args).
+fn usb_helper_command(sudo: &str, helper: &Path, mode: SudoMode) -> (String, Vec<String>) {
+    let helper = helper.display().to_string();
+    match mode {
+        SudoMode::Root => (helper, Vec::new()),
+        SudoMode::Cached => (sudo.to_string(), vec!["-n".into(), helper]),
+        // -S reads the password from stdin, -p "" hides sudo's own prompt
+        SudoMode::Password => (
+            sudo.to_string(),
+            vec!["-S".into(), "-p".into(), String::new(), helper],
+        ),
+    }
+}
+
+/// Run the helper, feeding the sudo password on stdin when it is needed.
+fn run_usb_helper(sudo: &str, helper: &Path, mode: SudoMode, password: &str) -> Result<(), String> {
+    let (program, args) = usb_helper_command(sudo, helper, mode);
+    let mut command = Command::new(&program);
+    command.args(&args);
+    if mode == SudoMode::Password {
+        command.stdin(Stdio::piped());
+    }
+    command.stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|err| format!("could not run {program}: {err}"))?;
+    if mode == SudoMode::Password {
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            let _ = writeln!(stdin, "{password}");
+        }
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|err| format!("{program} failed: {err}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(sudo_failure(&String::from_utf8_lossy(&out.stderr)))
+    }
+}
+
+/// Best message from sudo's stderr (wrong password, missing command, ...).
+fn sudo_failure(stderr: &str) -> String {
+    let text = stderr.trim();
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("try again") || lower.contains("incorrect password") {
+        return "Wrong sudo password - try again, or Esc to skip.".to_string();
+    }
+    if text.is_empty() {
+        "sudo failed - check the password, or run the command by hand.".to_string()
+    } else {
+        format!("sudo failed: {text}")
+    }
+}
+
+impl UsbRulePrompt {
+    /// Run the helper with this prompt's mode. Returns the success notice;
+    /// the password is dropped after every attempt, successful or not.
+    fn execute(&mut self) -> Result<String, String> {
+        if self.mode == SudoMode::Password && self.password.value.is_empty() {
+            return Err("Enter your sudo password (Esc to skip).".into());
+        }
+        let result = run_usb_helper(&self.sudo, &self.helper, self.mode, &self.password.value);
+        self.password.value.clear();
+        self.password.cursor = 0;
+        result.map(|()| match self.action {
+            UsbRuleAction::Install => format!(
+                "udev rule installed for {} USB device(s). Restart a running VM to use the new list.",
+                self.count
+            ),
+            UsbRuleAction::Remove => {
+                "udev rule removed - the USB devices are back to the host.".to_string()
+            }
+        })
+    }
+}
+
+/// Notice after the USB selection changed: what to run, and that the host
+/// loses the devices while the VM runs.
+fn usb_notice(dir: &Path, count: usize) -> String {
+    let helper = dir.join(generate::USB_HELPER);
+    if count == 0 {
+        format!(
+            "USB passthrough updated: 0 device(s). Run \"sudo {} --remove\" to drop the udev rule.",
+            helper.display()
+        )
+    } else {
+        format!(
+            "USB passthrough updated: {count} device(s). Run \"sudo {}\" to install the udev rule that lets QEMU use them - while the VM runs, the host cannot use those USB devices.",
+            helper.display()
+        )
+    }
+}
+
 /// Keep a name boring enough for a file name and the generated shell
 /// scripts: letters, digits, '.', '_' and '-'.
-fn sanitize_stem(raw: &str) -> String {
+pub(crate) fn sanitize_stem(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| {
@@ -4056,6 +4753,8 @@ mod tests {
 
         let mut app = App::with_registry(vec![], Some(registry));
         app.start_new_vm();
+        // plenty of free space: the profile's 30 GiB disk is not capped
+        app.free_disk_gib = Some(64);
         assert_eq!(app.step, Step::ProfileSelect);
         let index = app
             .profiles
@@ -4073,6 +4772,363 @@ mod tests {
         app.choose_profile(0);
         assert_eq!(app.disk_input, "20");
         assert_eq!(app.memory_input, INITIAL_RAM);
+        drop(app);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn stats_mode_defaults_to_min_and_persists() {
+        let (registry, path) = temp_registry("stats-mode");
+        let mut app = App::with_registry(vec![], Some(registry));
+        assert_eq!(app.stats_mode, profiles::Variant::Min);
+        app.toggle_stats_mode();
+        assert_eq!(app.stats_mode, profiles::Variant::Recommended);
+        drop(app);
+
+        let registry = registry::Registry::open_at(&path).unwrap();
+        let app = App::with_registry(vec![], Some(registry));
+        assert_eq!(app.stats_mode, profiles::Variant::Recommended);
+        drop(app);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn the_settings_menu_toggles_stats() {
+        let (registry, path) = temp_registry("settings-stats");
+        let mut app = App::with_registry(vec![], Some(registry));
+        app.step = Step::Settings;
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.settings_index, 1);
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.stats_mode, profiles::Variant::Recommended);
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.settings_index, 0);
+        // wraps around the whole menu
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.settings_index, SETTINGS_ITEMS - 1);
+        drop(app);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn preset_choices_follow_the_stats_toggle() {
+        let (registry, path) = temp_registry("stats-toggle");
+        registry.set_setting("default_user", "sibox").unwrap();
+        restore_presets(&registry);
+        let mut app = App::with_registry(vec![], Some(registry));
+        app.system_ram_gib = Some(64);
+        app.start_new_vm();
+        app.free_disk_gib = Some(64);
+
+        // default is min: even the recommended profile pre-fills min stats
+        let recommended = app
+            .profiles
+            .iter()
+            .position(|profile| profile.name == "Rust (recommended)")
+            .unwrap()
+            + 1;
+        app.choose_profile(recommended);
+        assert_eq!(app.disk_input, "10");
+        assert_eq!(app.memory_input, "4");
+
+        // recommended: the min profile pre-fills the recommended stats
+        app.stats_mode = profiles::Variant::Recommended;
+        let min = app
+            .profiles
+            .iter()
+            .position(|profile| profile.name == "Rust (min)")
+            .unwrap()
+            + 1;
+        app.choose_profile(min);
+        assert_eq!(app.disk_input, "30");
+        assert_eq!(app.memory_input, "8");
+
+        // edits to the counterpart profile are respected
+        app.stats_mode = profiles::Variant::Min;
+        let min_id = app.profiles[min - 1].id;
+        app.registry
+            .as_ref()
+            .unwrap()
+            .set_profile_setting(min_id, "default_ram", "6")
+            .unwrap();
+        app.choose_profile(recommended);
+        assert_eq!(app.memory_input, "6");
+        drop(app);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_recommended_prefill_is_capped_at_half_the_host_ram() {
+        let (registry, path) = temp_registry("ram-cap");
+        registry.set_setting("default_user", "sibox").unwrap();
+        restore_presets(&registry);
+        let mut app = App::with_registry(vec![], Some(registry));
+        app.system_ram_gib = Some(12); // half = 6
+        app.stats_mode = profiles::Variant::Recommended;
+        app.start_new_vm();
+        app.free_disk_gib = Some(64);
+        let recommended = app
+            .profiles
+            .iter()
+            .position(|profile| profile.name == "Rust (recommended)")
+            .unwrap()
+            + 1;
+        app.choose_profile(recommended);
+        assert_eq!(app.memory_input, "6");
+        assert_eq!(app.disk_input, "30");
+
+        // the min is kept when even it is above half: it is the requirement
+        app.system_ram_gib = Some(6); // half = 3
+        app.stats_mode = profiles::Variant::Min;
+        let min = app
+            .profiles
+            .iter()
+            .position(|profile| profile.name == "Rust (min)")
+            .unwrap()
+            + 1;
+        app.choose_profile(min);
+        assert_eq!(app.memory_input, "4");
+        drop(app);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn ram_above_half_needs_a_confirmation() {
+        let (registry, path) = temp_registry("ram-confirm");
+        let mut app = App::with_registry(vec![], Some(registry));
+        app.system_ram_gib = Some(8); // half = 4
+        app.step = Step::RamSize;
+        app.memory_input = "6".into();
+
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.ram_confirm, Some(6));
+        assert_eq!(app.step, Step::RamSize);
+        assert_eq!(app.memory_gib, None);
+
+        // no goes back to editing
+        app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(app.ram_confirm, None);
+
+        // yes accepts the value
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(app.memory_gib, Some(6));
+        assert_eq!(app.step, Step::Network);
+        drop(app);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn disk_guard_keeps_a_margin() {
+        assert_eq!(recommended_disk_gib(27), 13);
+        assert_eq!(recommended_disk_gib(10), 4);
+        assert_eq!(recommended_disk_gib(0), 0);
+        assert_eq!(disk_guard(27, 10), DiskVerdict::Ok);
+        assert_eq!(disk_guard(27, 14), DiskVerdict::Tight);
+        assert_eq!(disk_guard(10, 10), DiskVerdict::Tight);
+        assert_eq!(disk_guard(10, 11), DiskVerdict::TooLarge);
+    }
+
+    #[test]
+    fn the_disk_prefill_is_capped_to_the_free_space() {
+        let (registry, path) = temp_registry("disk-cap");
+        let mut app = App::with_registry(vec![], Some(registry));
+        app.free_disk_gib = Some(27);
+        app.disk_input = "30".into();
+        app.cap_disk_to_free_space();
+        assert_eq!(app.disk_input, "13");
+
+        // a value that fits keeps its size
+        app.free_disk_gib = Some(64);
+        app.disk_input = "30".into();
+        app.cap_disk_to_free_space();
+        assert_eq!(app.disk_input, "30");
+        drop(app);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_disk_above_the_free_space_is_refused() {
+        let (registry, path) = temp_registry("disk-block");
+        let mut app = App::with_registry(vec![], Some(registry));
+        app.free_disk_gib = Some(8);
+        app.step = Step::DiskSize;
+        app.disk_input = "10".into();
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.step, Step::DiskSize);
+        assert_eq!(app.disk_gib, None);
+        assert!(app.error.as_deref().unwrap().contains("new machine"));
+        drop(app);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_tight_disk_asks_first() {
+        let (registry, path) = temp_registry("disk-tight");
+        let mut app = App::with_registry(vec![], Some(registry));
+        app.free_disk_gib = Some(20);
+        app.step = Step::DiskSize;
+        app.disk_input = "15".into();
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.storage_confirm, Some(15));
+        assert_eq!(app.step, Step::DiskSize);
+
+        app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(app.storage_confirm, None);
+
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(app.disk_gib, Some(15));
+        assert_eq!(app.step, Step::RamSize);
+        drop(app);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn ram_larger_than_the_host_is_refused() {
+        let (registry, path) = temp_registry("ram-block");
+        let mut app = App::with_registry(vec![], Some(registry));
+        app.system_ram_gib = Some(8);
+        app.step = Step::RamSize;
+        app.memory_input = "8".into();
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.step, Step::RamSize);
+        assert_eq!(app.memory_gib, None);
+        assert_eq!(app.ram_confirm, None);
+        assert!(app.error.as_deref().unwrap().contains("new machine"));
+        drop(app);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn the_git_step_asks_two_questions_and_backs_out() {
+        let (registry, path) = temp_registry("git-step");
+        let mut app = App::with_registry(vec![], Some(registry));
+
+        // git: no goes straight on
+        app.step = Step::GitAsk;
+        app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(app.step, Step::GuiAsk);
+        assert!(!app.git);
+
+        // git: yes opens the config question; Esc backs out one question
+        app.step = Step::GitAsk;
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(app.git);
+        assert!(app.git_config_prompt);
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.git_config_prompt);
+        assert_eq!(app.step, Step::GitAsk);
+
+        // the git question backs to Account
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.step, Step::Account);
+
+        // config: no still continues to the GUI question
+        app.step = Step::GitAsk;
+        app.git_config_prompt = true;
+        app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(app.step, Step::GuiAsk);
+        assert!(!app.git_import_config);
+        drop(app);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn importing_the_git_config_reads_the_host_file() {
+        let dir =
+            std::env::temp_dir().join(format!("silicon-box-git-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("gitconfig");
+        std::fs::write(&config, "[user]\n\tname = Test\n").unwrap();
+        // SAFETY: this is the only test that touches GIT_CONFIG_GLOBAL, and
+        // nothing else reads it while it is set.
+        unsafe { std::env::set_var("GIT_CONFIG_GLOBAL", &config) };
+
+        let (registry, path) = temp_registry("git-import");
+        let mut app = App::with_registry(vec![], Some(registry));
+        app.step = Step::GitAsk;
+        app.handle_key(key(KeyCode::Char('y')));
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(app.step, Step::GuiAsk);
+        assert!(app.git_import_config);
+        assert_eq!(app.git_config.as_deref(), Some("[user]\n\tname = Test\n"));
+        assert_eq!(app.git_config_warning, None);
+
+        // a missing config warns instead of failing
+        // SAFETY: as above; the value is only read by this test.
+        unsafe { std::env::set_var("GIT_CONFIG_GLOBAL", dir.join("missing")) };
+        app.step = Step::GitAsk;
+        app.git_config_prompt = true;
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(app.step, Step::GuiAsk);
+        assert!(!app.git_import_config);
+        assert_eq!(app.git_config, None);
+        assert!(
+            app.git_config_warning
+                .as_deref()
+                .unwrap()
+                .contains("use Inject")
+        );
+
+        // SAFETY: as above; the test is done reading the variable.
+        unsafe { std::env::remove_var("GIT_CONFIG_GLOBAL") };
+        drop(app);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_cache_prompt_defaults_to_yes_and_can_be_skipped() {
+        let (registry, path) = temp_registry("cache-prompt");
+        let mut app = App::with_registry(vec![], Some(registry));
+
+        // yes cleans, no keeps
+        app.step = Step::CacheAsk;
+        app.handle_key(key(KeyCode::Char('n')));
+        assert!(!app.clean_cache);
+        app.step = Step::CacheAsk;
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(app.clean_cache);
+
+        // d remembers to clean and stops asking
+        app.step = Step::CacheAsk;
+        app.handle_key(key(KeyCode::Char('d')));
+        assert!(app.clean_cache);
+        assert!(app.cache_prompt_skip);
+        drop(app);
+
+        let registry = registry::Registry::open_at(&path).unwrap();
+        assert_eq!(registry.setting("cache_cleanup_skip"), Some("1".into()));
+        let mut app = App::with_registry(vec![], Some(registry));
+        assert!(app.cache_prompt_skip);
+
+        // the Settings entry clears it
+        app.toggle_cache_prompt();
+        assert!(!app.cache_prompt_skip);
+        drop(app);
+
+        let registry = registry::Registry::open_at(&path).unwrap();
+        assert_eq!(registry.setting("cache_cleanup_skip"), None);
+        drop(registry);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn packages_go_to_the_cache_prompt_unless_skipped() {
+        let (registry, path) = temp_registry("cache-skip");
+        let mut app = App::with_registry(vec![], Some(registry));
+
+        app.step = Step::Packages;
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.step, Step::CacheAsk);
+
+        app.cache_prompt_skip = true;
+        app.step = Step::Packages;
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.step, Step::FileName);
+        assert!(app.clean_cache);
         drop(app);
         std::fs::remove_file(&path).unwrap();
     }
@@ -4468,11 +5524,12 @@ mod tests {
         app.handle_key(key(KeyCode::Char('n')));
         assert!(old.exists());
         assert!(app.iso_removal_prompt.is_none());
-        assert!(app
-            .notice
-            .as_ref()
-            .unwrap()
-            .contains("will not be used again"));
+        assert!(
+            app.notice
+                .as_ref()
+                .unwrap()
+                .contains("will not be used again")
+        );
 
         // y deletes it
         let old2 = dir.join("archlinux-x86_64.iso.old-2026.12.23");
@@ -4759,5 +5816,152 @@ mod tests {
 
         fs::remove_dir_all(&dir).unwrap();
         let _ = fs::remove_file(&db);
+    }
+
+    #[test]
+    fn usb_notice_explains_the_helper_and_host_loss() {
+        let notice = usb_notice(Path::new("/vms/drobo"), 2);
+        assert!(notice.contains("sudo /vms/drobo/install-usb-rules.sh"));
+        assert!(notice.contains("2 device(s)"));
+        assert!(notice.contains("host cannot use"));
+
+        let removed = usb_notice(Path::new("/vms/drobo"), 0);
+        assert!(removed.contains("--remove"));
+    }
+
+    fn usb_device() -> UsbDevice {
+        UsbDevice {
+            vendor: "045e".into(),
+            product: "02c4".into(),
+            name: "Kinect".into(),
+            bus: "4".into(),
+            port: "6".into(),
+            speed: "5000".into(),
+        }
+    }
+
+    #[test]
+    fn usb_rule_action_follows_the_selection() {
+        // devices selected: always install/update, even when a rule exists
+        assert_eq!(usb_rule_action(2, false), Some(UsbRuleAction::Install));
+        assert_eq!(usb_rule_action(2, true), Some(UsbRuleAction::Install));
+        // last device removed: remove the installed rule
+        assert_eq!(usb_rule_action(0, true), Some(UsbRuleAction::Remove));
+        // nothing selected and nothing installed: nothing to do
+        assert_eq!(usb_rule_action(0, false), None);
+    }
+
+    #[test]
+    fn sudo_mode_prefers_root_then_cache() {
+        assert_eq!(sudo_mode(true, false), SudoMode::Root);
+        assert_eq!(sudo_mode(true, true), SudoMode::Root);
+        assert_eq!(sudo_mode(false, true), SudoMode::Cached);
+        assert_eq!(sudo_mode(false, false), SudoMode::Password);
+    }
+
+    #[test]
+    fn usb_helper_command_hides_the_sudo_prompt() {
+        let helper = Path::new("/vms/drobo/install-usb-rules.sh");
+        let (program, args) = usb_helper_command("sudo", helper, SudoMode::Root);
+        assert_eq!(program, "/vms/drobo/install-usb-rules.sh");
+        assert!(args.is_empty());
+
+        let (program, args) = usb_helper_command("sudo", helper, SudoMode::Cached);
+        assert_eq!(program, "sudo");
+        assert_eq!(args, ["-n", "/vms/drobo/install-usb-rules.sh"]);
+
+        let (program, args) = usb_helper_command("sudo", helper, SudoMode::Password);
+        assert_eq!(program, "sudo");
+        assert_eq!(args, ["-S", "-p", "", "/vms/drobo/install-usb-rules.sh"]);
+    }
+
+    #[test]
+    fn sudo_failure_explains_wrong_passwords() {
+        assert!(sudo_failure("Sorry, try again.").contains("Wrong sudo password"));
+        assert!(sudo_failure("sudo: a command was not found").contains("a command was not found"));
+        assert!(sudo_failure("").contains("sudo failed"));
+    }
+
+    #[test]
+    fn usb_edit_writes_the_rule_and_opens_the_sudo_prompt() {
+        let dir = std::env::temp_dir().join(format!("silicon-box-usb-edit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut app = App::with_registry(vec![usb_device()], None);
+        app.usb_selected = vec![true];
+        app.script_name = "run.sh".into();
+        app.found_vm = None; // disk name falls back to vm.qcow2
+        app.apply_usb_edit_in(&dir);
+
+        assert!(dir.join(generate::USB_RULES).is_file());
+        assert!(dir.join(generate::USB_HELPER).is_file());
+        assert_eq!(app.step, Step::UsbSudo);
+        let prompt = app.usb_prompt.as_ref().unwrap();
+        assert_eq!(prompt.action, UsbRuleAction::Install);
+        assert_eq!(prompt.count, 1);
+        assert!(prompt.helper.ends_with(generate::USB_HELPER));
+        assert_eq!(prompt.link, generate::usb_rule_dest("vm"));
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn usb_prompt_runs_the_helper_and_drops_the_password() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("silicon-box-usb-sudo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // fake sudo: no cached timestamp; -S reads the password and only runs
+        // the helper when it is "secret"
+        let sudo = dir.join("sudo");
+        fs::write(
+            &sudo,
+            r#"#!/bin/bash
+if [ "$1" = "-n" ]; then exit 1; fi
+read -r password
+if [ "$password" != "secret" ]; then
+    echo "Sorry, try again." >&2
+    exit 1
+fi
+shift 3
+exec "$@"
+"#,
+        )
+        .unwrap();
+        let helper = dir.join("helper.sh");
+        fs::write(&helper, "#!/bin/bash\nexit 0\n").unwrap();
+        for path in [&sudo, &helper] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let mut prompt = UsbRulePrompt {
+            helper: helper.clone(),
+            link: dir.join("99-test.rules"),
+            count: 2,
+            action: UsbRuleAction::Install,
+            mode: SudoMode::Password,
+            password: TextInput::new("secret"),
+            error: None,
+            sudo: sudo.display().to_string(),
+        };
+
+        let notice = prompt.execute().unwrap();
+        assert!(notice.contains("2 USB device(s)"));
+        assert!(prompt.password.value.is_empty());
+
+        prompt.password = TextInput::new("wrong");
+        let err = prompt.execute().unwrap_err();
+        assert!(err.contains("Wrong sudo password"));
+        assert!(prompt.password.value.is_empty());
+
+        // the password was dropped: a retry asks for it instead of reusing it
+        let err = prompt.execute().unwrap_err();
+        assert!(err.contains("Enter your sudo password"));
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

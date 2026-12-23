@@ -1,6 +1,7 @@
 use std::{io, time::Duration};
 
 use ratatui::{
+    Terminal,
     backend::CrosstermBackend,
     crossterm::{
         cursor::MoveTo,
@@ -11,16 +12,16 @@ use ratatui::{
         execute,
         style::Print,
         terminal::{
-            disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen,
-            LeaveAlternateScreen,
+            Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
+            enable_raw_mode,
         },
     },
-    Terminal,
 };
 
 mod app;
 mod disk;
 mod generate;
+mod host;
 mod input;
 mod packages;
 mod profiles;
@@ -63,8 +64,7 @@ fn main() -> io::Result<()> {
 
 /// Reset the terminal state the VM might have left behind: SGR, charsets,
 /// scroll region, autowrap, cursor and mouse reporting.
-const TERMINAL_RESET: &str =
-    "\x1b[0m\x1b(B\x1b)B\x0f\x1b[r\x1b[?7h\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l";
+const TERMINAL_RESET: &str = "\x1b[0m\x1b(B\x1b)B\x0f\x1b[r\x1b[?7h\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l";
 
 fn run<B: ratatui::backend::Backend>(
     terminal: &mut Terminal<B>,

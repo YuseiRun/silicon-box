@@ -50,6 +50,15 @@ Running / creating VMs:
 - The Arch ISO (downloaded once into `~/.local/share/silicon-box/`) and roughly 15 GB free disk
 - Linux for USB device discovery (reads sysfs); the TUI itself builds on macOS and Windows too
 
+Do **not** run silicon-box as root (`sudo ./silicon-box`). It only needs root
+for one thing - installing the udev rule for USB passthrough - and the TUI
+asks for the sudo password when it does that. Running the whole app as root
+makes the VM folders, launch scripts, `usb.rules` and the registry
+(`~/.local/share/silicon-box/registry.db`) root-owned, so later runs as your
+user can no longer edit or delete them; with sudo's default `HOME=/root` it
+would also use `/root/.local/share/silicon-box` instead of your own registry
+and ISO folder.
+
 No Python is required.
 
 ## Start screen
@@ -63,7 +72,10 @@ No Python is required.
 - **Settings** - toggle **Vim** or **Regular keyboard** mode (mouse works
   in both; vim mode shows the current mode - `NORMAL`, `INSERT`,
   `VISUAL`, `VISUAL LINE`, `VISUAL BLOCK` - in the footer), pick a theme,
-  toggle the banner, edit the defaults and **Check for updates**: it lists
+  choose whether language presets default to their **min** or
+  **recommended** stats (min by default), toggle whether the cache-cleanup
+  question is asked, toggle the banner, edit the defaults and
+  **Check for updates**: it lists
   pending pacman updates and compares the local Arch ISO with the mirror.
   `d` downloads a newer ISO as `.new` and only swaps it in once the
   download has finished (the old one becomes
@@ -87,7 +99,9 @@ all to app defaults` only resets that profile.
 - The first run seeds language presets for the top-10 languages (Python,
   JavaScript/TypeScript, Java, C/C++, C#, Go, Rust, PHP, Ruby, Kotlin),
   each as `(min)` and `(recommended)`; `Restore language presets` brings
-  back any that were deleted.
+  back any that were deleted. The **Profile stats** setting picks which
+  of the two the wizard uses when a preset is selected: it swaps to the
+  counterpart profile (or the built-in stats if it was deleted).
 
 Profiles only affect **new** VMs: the wizard starts by asking which one
 to pre-fill from.
@@ -114,22 +128,33 @@ you to ask AI to do it at that path.
 
 1. **Profile** - Generic Default or a saved profile; the wizard is
    pre-filled from it (the last used one is pre-selected)
-2. **Disk size** (GiB, at least 6)
-3. **RAM** (GiB, 1-128)
+2. **Disk size** (GiB, at least 6) - the suggested size is capped at half
+   of the free space (keeping 1 GiB for the host); going above that asks
+   first, a size larger than the free space is refused, and with less than
+   10 GiB left it suggests freeing up space on the host
+3. **RAM** (GiB, 1-128) - a suggested value never goes above half of this
+   computer's RAM; above half it shows the profile's minimum and asks
+   before continuing, and a VM can never take all of the host's RAM
 4. **Network access**: All / Internet only / Intranet only / None
 5. **USB passthrough**: y/n, then a checklist of the host USB devices
 6. **Account**: username, password, root password, auto login
    (passwords are masked; the eye toggle reveals them - click it or press
    Space in normal mode)
-7. **GUI application?** - if yes, `weston` + `mesa` are installed;
+7. **Git** - whether to use git in the VM; if yes, whether to import your
+   global git config (`~/.gitconfig`) into the VM. A config that cannot be
+   read is only a warning, not a failure: use **Inject** to add it later
+8. **GUI application?** - if yes, `weston` + `mesa` are installed;
    Weston Headless (`weston --backend=headless-backend.so`) is the
    recommended way to test GUI apps headlessly and take screenshots
-8. **Extra packages** - comma separated; they are resolved inside the VM
+9. **Extra packages** - comma separated; they are resolved inside the VM
    (pacman first, then the AUR) and a broken one is skipped
-9. **Launch script name** - defaults to `run-{SIZE}GB-{A|I|L|N}.sh`
-   (A=All, I=Internet only, L=LAN only, N=None); existing files get a
-   `-1`, `-2`, ... suffix
-10. **Confirm** - then the TUI runs the install and streams the progress
+10. **Cache cleanup** - remove the unused yay/pacman cache inside the VM
+    to free space (recommended yes); `d` always cleans and stops asking,
+    and Settings can turn the question back on
+11. **Launch script name** - defaults to `run-{SIZE}GB-{A|I|L|N}.sh`
+    (A=All, I=Internet only, L=LAN only, N=None); existing files get a
+    `-1`, `-2`, ... suffix
+12. **Confirm** - then the TUI runs the install and streams the progress
 
 Navigation is vim-flavoured: `j`/`k` move, `h`/Esc go back, `g`/`G` jump.
 On the account screen `Esc` switches between INSERT and NORMAL mode,

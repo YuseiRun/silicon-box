@@ -49,10 +49,12 @@ sed -i 's/^#ParallelDownloads.*/ParallelDownloads = 5/' /etc/pacman.conf
 sed -i 's/^#Color$/Color/' /etc/pacman.conf
 
 @PACKAGE_SETUP@
+@GIT_SETUP@
 @TOOL_SETUP@
 if command -v rustup >/dev/null 2>&1; then
     echo '### [target] rust toolchain'
     sudo -u @USERNAME@ -H rustup default stable
 fi
 
+@CACHE_CLEANUP@
 echo '### [target] TARGET_SETUP_OK'

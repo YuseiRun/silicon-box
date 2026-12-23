@@ -1,17 +1,17 @@
 use ratatui::{
+    Frame,
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
         Block, BorderType, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph, Wrap,
     },
-    Frame,
 };
 
 use crate::{
     app::{
-        default_vm_dir, App, Editor, Job, NetMode, Step, ACCOUNT_FIELDS, DEFAULT_EXTRACT_COMMAND,
-        DEFAULT_KEYS, INITIAL_DISK, INITIAL_RAM,
+        ACCOUNT_FIELDS, App, DEFAULT_EXTRACT_COMMAND, DEFAULT_KEYS, DiskVerdict, Editor,
+        INITIAL_DISK, INITIAL_RAM, Job, NetMode, Step, SudoMode, UsbRuleAction, default_vm_dir,
     },
     generate,
     input::{Mode, TextInput},
@@ -98,6 +98,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Step::ProfileName => draw_profile_name(frame, app, body),
         Step::ProfileConflict => draw_profile_conflict(frame, app, body),
         Step::VmMenu => draw_vm_menu(frame, app, body),
+        Step::UsbSudo => draw_usb_sudo(frame, app, body),
         Step::ExpandSize => draw_expand(frame, app, body),
         _ => {
             let cols = Layout::horizontal([Constraint::Min(30), Constraint::Length(SIDEBAR_WIDTH)])
@@ -109,11 +110,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 Step::UsbAsk => draw_usb_ask(frame, app, cols[0]),
                 Step::UsbSelect => draw_usb_select(frame, app, cols[0]),
                 Step::Account => draw_account(frame, app, cols[0]),
+                Step::GitAsk => draw_git_ask(frame, app, cols[0]),
                 Step::GuiAsk => draw_gui_ask(frame, app, cols[0]),
                 Step::EditorAsk => draw_editor_ask(frame, app, cols[0]),
                 Step::ToolSelect => draw_tool_select(frame, app, cols[0]),
                 Step::ToolAdd => draw_tool_add(frame, app, cols[0]),
                 Step::Packages => draw_packages(frame, app, cols[0]),
+                Step::CacheAsk => draw_cache_ask(frame, app, cols[0]),
                 Step::FileName => draw_filename(frame, app, cols[0]),
                 Step::Nickname => draw_nickname(frame, app, cols[0]),
                 Step::EditNickname => draw_edit_nickname(frame, app, cols[0]),
@@ -375,10 +378,11 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         }
         Step::InjectPaths => "type paths   Tab: complete   Enter: check / continue   h/Esc: back",
         Step::InjectDest => "type a path   Enter: inject   h/Esc: back",
-        Step::DiskSize => "Enter: next   Esc: quit   Ctrl-U: clear",
+        Step::DiskSize => "Enter: next   h/Esc: back   Ctrl-U: clear",
         Step::RamSize => "Enter: next   h/Esc: back   Ctrl-U: clear",
         Step::Network => "j/k: choose   Enter: next   h/Esc: back",
         Step::UsbAsk => "y/n   h/Esc: back",
+        Step::GitAsk => "y/n   h/Esc: back",
         Step::GuiAsk => "y/n   h/Esc: back",
         Step::EditorAsk => "j/k: choose   Enter: next   h/Esc: back",
         Step::ToolSelect => "j/k: choose   a: add a package   Enter: next   h/Esc: back",
@@ -386,6 +390,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         Step::UsbSelect => "j/k: move   Space: toggle   Enter: done   h/Esc: back",
         Step::Account => "Tab/j/k: field   i/Enter: edit   Space: reveal   Esc: normal/back",
         Step::Packages => "type packages   Enter: check / continue   h/Esc: back",
+        Step::CacheAsk => "y/n: answer   d: don't ask again   h/Esc: back",
         Step::FileName => "Enter: accept   h/Esc: back   Ctrl-U: clear",
         Step::Nickname => "type a nickname   Enter: next   h/Esc: back",
         Step::EditNickname => "type a nickname   Enter: save   h/Esc: back",
@@ -393,6 +398,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         Step::Confirm => "Enter: create the VM now   s: only save scripts   h/Esc: back",
         Step::EditMenu => "j/k: choose   Enter: select   h/Esc: back",
         Step::EditUsb => "j/k: move   Space: toggle   Enter: apply   h/Esc: back",
+        Step::UsbSudo => "type the sudo password   Enter: run   Esc: skip",
         Step::EditNet => "j/k: choose   Enter: apply   h/Esc: back",
         Step::EditMemory => "type GiB   Enter: apply   h/Esc: back   Ctrl-U: clear",
         Step::ExpandSize => "Enter: expand   h/Esc: back   Ctrl-U: clear",
@@ -619,6 +625,12 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
 
     let items = vec![
         ListItem::new("Set defaults"),
+        ListItem::new(format!("Profile stats: {}", app.stats_mode.label())),
+        ListItem::new(if app.cache_prompt_skip {
+            "Cache cleanup prompt: don't ask (always clean)"
+        } else {
+            "Cache cleanup prompt: ask"
+        }),
         ListItem::new("Check for updates"),
         ListItem::new(format!("Theme: {}", theme::THEMES[app.theme_index].name)),
         ListItem::new(format!(
@@ -889,7 +901,7 @@ fn draw_profile_select(frame: &mut Frame, app: &App, area: Rect) {
     let rows = Layout::vertical([Constraint::Length(3), Constraint::Min(1)]).split(area);
     frame.render_widget(
         Paragraph::new(vec![
-            heading("Step 1/12 - Profile"),
+            heading("Step 1/14 - Profile"),
             Line::from(Span::styled(
                 "Pick the defaults this VM starts from; the wizard is pre-filled from it.",
                 dim(),
@@ -1390,9 +1402,58 @@ fn draw_extract_command(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
 
+/// Host RAM line and the "above 50%" warning shared by the RAM screens.
+fn ram_host_lines(app: &App, show_requirement: bool) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let Some(total) = app.system_ram_gib else {
+        return lines;
+    };
+    lines.push(Line::from(Span::styled(
+        format!(
+            "This computer has {total} GiB of RAM - 50% is {} GiB.",
+            total / 2
+        ),
+        dim(),
+    )));
+    let Ok(gib) = app.memory_input.parse::<u64>() else {
+        return lines;
+    };
+    if !app.ram_above_half(gib) {
+        return lines;
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!("{gib} GiB is more than 50% of this computer's {total} GiB."),
+        Style::default().fg(theme::theme().error),
+    )));
+    if show_requirement {
+        if let Some(min) = app.selected_min_ram() {
+            lines.push(Line::from(Span::styled(
+                format!("The selected profile needs at least {min} GiB of RAM."),
+                Style::default().fg(theme::theme().error),
+            )));
+        }
+    }
+    if app.ram_confirm.is_some() {
+        lines.push(Line::from(vec![
+            Span::raw("Use it anyway?  "),
+            Span::styled("[y]", accent().add_modifier(Modifier::BOLD)),
+            Span::raw(" yes   "),
+            Span::styled("[n]", accent().add_modifier(Modifier::BOLD)),
+            Span::raw(" no"),
+        ]));
+    } else {
+        lines.push(Line::from(Span::styled(
+            "Press Enter to confirm going above 50%.",
+            dim(),
+        )));
+    }
+    lines
+}
+
 fn draw_ram(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 3/12 - RAM"),
+        heading("Step 3/14 - RAM"),
         Line::from(""),
         Line::from("How much RAM should the VM get?"),
         Line::from(""),
@@ -1412,6 +1473,7 @@ fn draw_ram(frame: &mut Frame, app: &App, area: Rect) {
             dim(),
         )),
     ];
+    lines.extend(ram_host_lines(app, true));
     push_error(&mut lines, app);
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
@@ -1433,13 +1495,14 @@ fn draw_edit_memory(frame: &mut Frame, app: &App, area: Rect) {
             Span::styled("  GiB", dim()),
         ]),
     ];
+    lines.extend(ram_host_lines(app, false));
     push_error(&mut lines, app);
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
 
 fn draw_disk_size(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 2/12 - Disk size"),
+        heading("Step 2/14 - Disk size"),
         Line::from(""),
         Line::from("How large should the VM disk be?"),
         Line::from(""),
@@ -1459,6 +1522,54 @@ fn draw_disk_size(frame: &mut Frame, app: &App, area: Rect) {
             dim(),
         )),
     ];
+    if let Some(free) = app.free_disk_gib {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "This computer has {free} GiB free - up to {} GiB is recommended for the VM.",
+                app.recommended_disk().unwrap_or_default()
+            ),
+            dim(),
+        )));
+    }
+    match app.disk_verdict() {
+        Some(DiskVerdict::TooLarge) => {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "This VM does not fit on this computer - you will need to move to a new machine.",
+                Style::default().fg(theme::theme().error),
+            )));
+        }
+        Some(DiskVerdict::Tight) => {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "More than half of the free space: you won't be able to remove files using the TUI without that extra space.",
+                Style::default().fg(theme::theme().warning),
+            )));
+            if app.storage_confirm.is_some() {
+                lines.push(Line::from(vec![
+                    Span::raw("Use it anyway?  "),
+                    Span::styled("[y]", accent().add_modifier(Modifier::BOLD)),
+                    Span::raw(" yes   "),
+                    Span::styled("[n]", accent().add_modifier(Modifier::BOLD)),
+                    Span::raw(" no"),
+                ]));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "Press Enter to confirm going above half.",
+                    dim(),
+                )));
+            }
+        }
+        _ => {}
+    }
+    if let Some(left) = app.disk_left_gib() {
+        if left < 10 {
+            lines.push(Line::from(Span::styled(
+                format!("Less than 10 GiB ({left} GiB) will be left on this computer - consider freeing up space on the host machine."),
+                Style::default().fg(theme::theme().warning),
+            )));
+        }
+    }
     push_error(&mut lines, app);
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
@@ -1489,7 +1600,7 @@ fn draw_net_list(frame: &mut Frame, app: &App, area: Rect, title: &str) {
 fn draw_network(frame: &mut Frame, app: &App, area: Rect) {
     let rows = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).split(area);
     frame.render_widget(
-        Paragraph::new(vec![heading("Step 4/12 - Network access"), Line::from("")]),
+        Paragraph::new(vec![heading("Step 4/14 - Network access"), Line::from("")]),
         rows[0],
     );
     draw_net_list(frame, app, rows[1], "Network access");
@@ -1548,7 +1659,7 @@ fn draw_edit_menu(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_usb_ask(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 5/12 - USB devices"),
+        heading("Step 5/14 - USB devices"),
         Line::from(""),
         Line::from("Do you need access to specific USB devices?"),
         Line::from(""),
@@ -1607,6 +1718,76 @@ fn draw_edit_usb(frame: &mut Frame, app: &App, area: Rect) {
         area,
         "Edit USB devices - checked ones are passed through",
     );
+}
+
+fn draw_usb_sudo(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(prompt) = &app.usb_prompt else {
+        return;
+    };
+    let rows = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).split(area);
+    let title = match prompt.action {
+        UsbRuleAction::Install => "Install USB access rule",
+        UsbRuleAction::Remove => "Remove USB access rule",
+    };
+    frame.render_widget(
+        Paragraph::new(vec![heading(title), Line::from("")]),
+        rows[0],
+    );
+
+    let command = match prompt.mode {
+        SudoMode::Root => prompt.helper.display().to_string(),
+        SudoMode::Cached => format!("sudo -n {}", prompt.helper.display()),
+        SudoMode::Password => format!("sudo {}", prompt.helper.display()),
+    };
+    let mut lines = vec![
+        Line::from(Span::styled("Will run:", dim())),
+        Line::from(Span::styled(format!("  {command}"), accent())),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("Why: ", bold()),
+            Span::raw(match prompt.action {
+                UsbRuleAction::Install => format!(
+                    "it links {} to this VM's usb.rules and reloads udev, so QEMU can open the {} selected USB device(s).",
+                    prompt.link.display(),
+                    prompt.count
+                ),
+                UsbRuleAction::Remove => format!(
+                    "it removes {} and reloads udev, so the USB devices go back to the host.",
+                    prompt.link.display()
+                ),
+            }),
+        ]),
+        Line::from(""),
+    ];
+    if prompt.action == UsbRuleAction::Install {
+        lines.push(Line::from(Span::styled(
+            "Heads up: while the VM is running, the host cannot use those USB devices - unmount them on the host first.",
+            Style::default().fg(theme::theme().warning),
+        )));
+        lines.push(Line::from(""));
+    }
+    if prompt.mode == SudoMode::Password {
+        let base = Style::default().fg(theme::theme().input);
+        let sel = Style::default().fg(Color::Black).bg(theme::theme().input);
+        let mut spans = vec![Span::styled("sudo password: ", bold())];
+        spans.extend(input_spans(&prompt.password, true, 32, base, sel));
+        lines.push(Line::from(spans));
+    }
+    if let Some(err) = &prompt.error {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!("  ! {err}"),
+            Style::default().fg(theme::theme().error),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled("[Enter]", accent().add_modifier(Modifier::BOLD)),
+        Span::raw(" run     "),
+        Span::styled("[Esc]", accent().add_modifier(Modifier::BOLD)),
+        Span::raw(" skip (the rule stays as it is)"),
+    ]));
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), rows[1]);
 }
 
 fn input_spans(
@@ -1673,7 +1854,7 @@ fn draw_account(frame: &mut Frame, app: &mut App, area: Rect) {
     .split(area);
 
     frame.render_widget(
-        Paragraph::new(vec![heading("Step 6/12 - Account"), Line::from("")]),
+        Paragraph::new(vec![heading("Step 6/14 - Account"), Line::from("")]),
         rows[0],
     );
 
@@ -1868,9 +2049,49 @@ fn package_line(package: &PackageCheck) -> Line<'static> {
     ])
 }
 
+fn draw_git_ask(frame: &mut Frame, app: &App, area: Rect) {
+    let mut lines = vec![
+        heading("Step 7/14 - Git"),
+        Line::from(""),
+        Line::from("Do you want to use git in the VM?"),
+        Line::from(""),
+    ];
+    if app.git_config_prompt {
+        lines.push(Line::from(vec![
+            Span::raw("  git: "),
+            Span::styled("yes", accent().add_modifier(Modifier::BOLD)),
+        ]));
+        lines.push(Line::from(""));
+        lines.push(Line::from(
+            "Import your global git config (~/.gitconfig) into the VM?",
+        ));
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(vec![
+        Span::raw("  "),
+        Span::styled("[y]", accent().add_modifier(Modifier::BOLD)),
+        Span::raw(" yes     "),
+        Span::styled("[n]", accent().add_modifier(Modifier::BOLD)),
+        Span::raw(" no"),
+    ]));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "git is installed on every VM; the config is copied into your home folder.",
+        dim(),
+    )));
+    if let Some(warning) = &app.git_config_warning {
+        lines.push(Line::from(Span::styled(
+            warning.clone(),
+            Style::default().fg(theme::theme().warning),
+        )));
+    }
+    push_error(&mut lines, app);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
 fn draw_gui_ask(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 7/12 - GUI application"),
+        heading("Step 8/14 - GUI application"),
         Line::from(""),
         Line::from("Do you plan on making a GUI application?"),
         Line::from(""),
@@ -1899,7 +2120,7 @@ fn draw_editor_ask(frame: &mut Frame, app: &App, area: Rect) {
     let rows = Layout::vertical([Constraint::Length(3), Constraint::Min(1)]).split(area);
     frame.render_widget(
         Paragraph::new(vec![
-            heading("Step 8/12 - Editor"),
+            heading("Step 9/14 - Editor"),
             Line::from(""),
             Line::from("Which editor should the VM get?"),
         ]),
@@ -1930,7 +2151,7 @@ fn draw_tool_select(frame: &mut Frame, app: &App, area: Rect) {
     .split(area);
     frame.render_widget(
         Paragraph::new(vec![
-            heading("Step 9/12 - AI coding tool"),
+            heading("Step 10/14 - AI coding tool"),
             Line::from(""),
             Line::from(Span::styled(
                 if app.tools_loading {
@@ -2017,7 +2238,7 @@ fn draw_tool_add(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_packages(frame: &mut Frame, app: &App, area: Rect) {
     let lines = vec![
-        heading("Step 10/12 - Packages"),
+        heading("Step 11/14 - Packages"),
         Line::from(""),
         Line::from("Extra packages to install (comma separated, optional):"),
         Line::from(""),
@@ -2040,9 +2261,38 @@ fn draw_packages(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
 
+fn draw_cache_ask(frame: &mut Frame, app: &App, area: Rect) {
+    let mut lines = vec![
+        heading("Step 12/14 - Cache cleanup"),
+        Line::from(""),
+        Line::from("Clean up the unused yay/pacman cache to free space?"),
+        Line::from(""),
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled("[y]", accent().add_modifier(Modifier::BOLD)),
+            Span::raw(" yes (recommended)     "),
+            Span::styled("[n]", accent().add_modifier(Modifier::BOLD)),
+            Span::raw(" no     "),
+            Span::styled("[d]", accent().add_modifier(Modifier::BOLD)),
+            Span::raw(" don't ask again"),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Removes cached packages and the yay build folder inside the VM, not on this computer.",
+            dim(),
+        )),
+        Line::from(Span::styled(
+            "\"Don't ask again\" always cleans and can be reset in Settings.",
+            dim(),
+        )),
+    ];
+    push_error(&mut lines, app);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
 fn draw_filename(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 11/12 - Launch script"),
+        heading("Step 13/14 - Launch script"),
         Line::from(""),
         Line::from("Name of the script that will boot the VM:"),
         Line::from(""),
@@ -2078,7 +2328,7 @@ fn draw_filename(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_nickname(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 12/12 - Nickname"),
+        heading("Step 14/14 - Nickname"),
         Line::from(""),
         Line::from("Nickname shown in the VM lists:"),
         Line::from(""),
@@ -2231,18 +2481,22 @@ fn draw_confirm_delete(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_confirm(frame: &mut Frame, app: &App, area: Rect) {
+    let disk = format!(
+        "{} GiB  ({})",
+        app.disk_gib.unwrap_or(10),
+        app.wizard_disk_name()
+    );
+    let disk = match (app.free_disk_gib, app.disk_gib) {
+        (Some(free), Some(gib)) if free.saturating_sub(gib) < 10 => {
+            format!("{disk} - less than 10 GiB will be left on the host")
+        }
+        _ => disk,
+    };
     let mut lines = vec![
         heading("Ready to build"),
         Line::from(""),
         recap_line("Folder", &app.wizard_vm_dir().display().to_string()),
-        recap_line(
-            "Disk",
-            &format!(
-                "{} GiB  ({})",
-                app.disk_gib.unwrap_or(10),
-                app.wizard_disk_name()
-            ),
-        ),
+        recap_line("Disk", &disk),
         recap_line("RAM", &format!("{} GiB", app.memory_gib.unwrap_or(4))),
         recap_line("Network", app.net_mode().label()),
     ];
@@ -2272,6 +2526,24 @@ fn draw_confirm(frame: &mut Frame, app: &App, area: Rect) {
         "Auto login",
         if app.autologin { "yes" } else { "no" },
     ));
+    let git = if !app.git {
+        "no".to_string()
+    } else if app.git_import_config && app.git_config.is_some() {
+        "yes (global config imported)".to_string()
+    } else if app.git_config_warning.is_some() {
+        "yes (config not sent - use Inject)".to_string()
+    } else {
+        "yes".to_string()
+    };
+    lines.push(recap_line("Git", &git));
+    let cache = if !app.clean_cache {
+        "no".to_string()
+    } else if app.cache_prompt_skip {
+        "yes (always)".to_string()
+    } else {
+        "yes".to_string()
+    };
+    lines.push(recap_line("Cache cleanup", &cache));
     lines.push(recap_line(
         "GUI tools",
         if app.gui {
@@ -2313,6 +2585,12 @@ fn draw_confirm(frame: &mut Frame, app: &App, area: Rect) {
         Span::styled("s", accent().add_modifier(Modifier::BOLD)),
         Span::raw(" = only save the scripts"),
     ]));
+    if let Some(warning) = &app.git_config_warning {
+        lines.push(Line::from(Span::styled(
+            warning.clone(),
+            Style::default().fg(theme::theme().warning),
+        )));
+    }
     push_error(&mut lines, app);
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
@@ -2570,6 +2848,13 @@ fn draw_done(frame: &mut Frame, app: &App, area: Rect) {
         )));
         lines.push(Line::from(""));
     }
+    if let Some(warning) = &app.git_config_warning {
+        lines.push(Line::from(Span::styled(
+            warning.clone(),
+            Style::default().fg(theme::theme().warning),
+        )));
+        lines.push(Line::from(""));
+    }
     if let Some(old) = &app.iso_removal_prompt {
         lines.push(Line::from(Span::styled(
             format!("Remove the old ISO {}?", old.display()),
@@ -2610,7 +2895,7 @@ mod tests {
         app::{App, InstallState, Job, Step},
         usb::UsbDevice,
     };
-    use ratatui::{backend::TestBackend, Terminal};
+    use ratatui::{Terminal, backend::TestBackend};
     use std::sync::mpsc;
 
     fn app_at(step: Step) -> App {
@@ -2659,6 +2944,7 @@ mod tests {
             Step::ToolSelect,
             Step::ToolAdd,
             Step::Packages,
+            Step::CacheAsk,
             Step::FileName,
             Step::Confirm,
             Step::EditMenu,
@@ -2680,6 +2966,30 @@ mod tests {
             assert!(text.contains("██"), "{step:?} missing logo");
             assert!(text.contains("CONFIGURATION"), "{step:?} missing sidebar");
         }
+    }
+
+    #[test]
+    fn usb_sudo_screen_shows_the_command_and_warning() {
+        use crate::app::{SudoMode, UsbRuleAction, UsbRulePrompt};
+        use crate::input::TextInput;
+
+        let mut app = app_at(Step::UsbSudo);
+        app.usb_prompt = Some(UsbRulePrompt {
+            helper: std::path::PathBuf::from("/vms/drobo/install-usb-rules.sh"),
+            link: std::path::PathBuf::from("/etc/udev/rules.d/99-silicon-box-drobo.rules"),
+            count: 2,
+            action: UsbRuleAction::Install,
+            mode: SudoMode::Password,
+            password: TextInput::new("hunter2"),
+            error: None,
+            sudo: "sudo".into(),
+        });
+        let text = render(&mut app);
+        assert!(text.contains("Install USB access rule"));
+        assert!(text.contains("sudo /vms/drobo/install-usb-rules.sh"));
+        assert!(text.contains("host cannot use those USB devices"));
+        assert!(text.contains("*******"));
+        assert!(!text.contains("hunter2"));
     }
 
     #[test]
@@ -2763,6 +3073,104 @@ mod tests {
             let text = render(&mut app);
             assert!(text.contains("██"), "{step:?} missing logo");
         }
+    }
+
+    #[test]
+    fn settings_shows_the_profile_stats_toggle() {
+        let mut app = app_at(Step::Settings);
+        let text = render(&mut app);
+        assert!(text.contains("Profile stats: min"));
+        app.stats_mode = crate::profiles::Variant::Recommended;
+        let text = render(&mut app);
+        assert!(text.contains("Profile stats: recommended"));
+    }
+
+    #[test]
+    fn ram_step_warns_above_half_the_host_ram() {
+        let mut app = app_at(Step::RamSize);
+        app.system_ram_gib = Some(8);
+        app.memory_input = "6".into();
+        let text = render(&mut app);
+        assert!(text.contains("50% is 4 GiB"));
+        assert!(text.contains("more than 50%"));
+        assert!(text.contains("Press Enter to confirm"));
+
+        app.ram_confirm = Some(6);
+        let text = render(&mut app);
+        assert!(text.contains("Use it anyway?"));
+        assert!(text.contains("[y]"));
+    }
+
+    #[test]
+    fn git_step_renders_both_questions() {
+        let mut app = app_at(Step::GitAsk);
+        let text = render(&mut app);
+        assert!(text.contains("use git in the VM"));
+        assert!(!text.contains("Import your global"));
+
+        app.git_config_prompt = true;
+        let text = render(&mut app);
+        assert!(text.contains("Import your global git config"));
+    }
+
+    #[test]
+    fn cache_prompt_and_settings_state_render() {
+        let mut app = app_at(Step::CacheAsk);
+        let text = render(&mut app);
+        assert!(text.contains("yes (recommended)"));
+        assert!(text.contains("don't ask again"));
+
+        let mut app = app_at(Step::Settings);
+        assert!(render(&mut app).contains("Cache cleanup prompt: ask"));
+        app.cache_prompt_skip = true;
+        assert!(render(&mut app).contains("don't ask (always clean)"));
+    }
+
+    #[test]
+    fn confirm_recaps_git_and_its_warning() {
+        let mut app = app_at(Step::Confirm);
+        app.git = true;
+        app.git_import_config = true;
+        app.git_config = Some("[user]\n\tname = Test\n".into());
+        let text = render(&mut app);
+        assert!(text.contains("global config imported"));
+        assert!(text.contains("Cache cleanup"));
+
+        app.git_config = None;
+        app.git_config_warning = Some("Git config wasn't sent - use Inject to add it.".into());
+        let text = render(&mut app);
+        assert!(text.contains("use Inject"));
+
+        app.free_disk_gib = Some(20);
+        app.disk_gib = Some(15);
+        let text = render(&mut app);
+        assert!(text.contains("less than 10 GiB will be left"));
+    }
+
+    #[test]
+    fn disk_step_shows_free_space_and_warnings() {
+        let mut app = app_at(Step::DiskSize);
+        app.free_disk_gib = Some(27);
+        app.disk_input = "10".into();
+        let text = render(&mut app);
+        assert!(text.contains("27 GiB free"));
+        assert!(text.contains("up to 13 GiB is recommended"));
+
+        // tight: ask first
+        app.disk_input = "20".into();
+        let text = render(&mut app);
+        assert!(text.contains("More than half of the free space"));
+        assert!(text.contains("Press Enter to confirm"));
+        app.storage_confirm = Some(20);
+        let text = render(&mut app);
+        assert!(text.contains("Use it anyway?"));
+
+        // too large: blocked, plus the free-up-space advice
+        app.storage_confirm = None;
+        app.disk_input = "30".into();
+        let text = render(&mut app);
+        assert!(text.contains("does not fit"));
+        assert!(text.contains("freeing up space"));
     }
 
     #[test]

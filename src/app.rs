@@ -47,6 +47,7 @@ pub enum Step {
     UsbAsk,
     UsbSelect,
     Account,
+    GitAsk,
     GuiAsk,
     EditorAsk,
     ToolSelect,
@@ -646,6 +647,16 @@ pub struct App {
     pub password: TextInput,
     pub root_password: TextInput,
     pub autologin: bool,
+    /// git was requested for the VM
+    pub git: bool,
+    /// import the host's global git config
+    pub git_import_config: bool,
+    /// the "import your config?" question is showing
+    pub git_config_prompt: bool,
+    /// the host's global git config, ready to be written into the VM
+    pub git_config: Option<String>,
+    /// the config could not be read: warn instead of failing
+    pub git_config_warning: Option<String>,
     /// installing GUI tooling (weston + mesa)
     pub gui: bool,
     pub account_field: usize,
@@ -817,6 +828,11 @@ impl App {
             password: TextInput::new(&password),
             root_password: TextInput::new(&password),
             autologin: true,
+            git: false,
+            git_import_config: false,
+            git_config_prompt: false,
+            git_config: None,
+            git_config_warning: None,
             gui: false,
             account_field: 0,
             packages_input,
@@ -1212,6 +1228,8 @@ impl App {
                 }),
             disk_name: self.wizard_disk_name(),
             iso_dir: self.iso_dir.clone(),
+            git: self.git,
+            git_config: self.git_config.clone(),
         };
         let selected = self.selected_usbs();
         generate::generate(&options, &selected, out)
@@ -3457,7 +3475,13 @@ impl App {
                             Some("Enter a whole number of GiB, at least 6 (e.g. 10).".into())
                     }
                 },
-                KeyCode::Esc => self.quit = true,
+                KeyCode::Esc | KeyCode::Char('h') => {
+                    self.step = if self.profiles.is_empty() {
+                        Step::Start
+                    } else {
+                        Step::ProfileSelect
+                    };
+                }
                 _ => {}
             },
 
@@ -3474,7 +3498,7 @@ impl App {
                     self.error = None;
                     self.step = Step::UsbAsk;
                 }
-                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::DiskSize,
+                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::RamSize,
                 _ => {}
             },
 
@@ -3519,6 +3543,55 @@ impl App {
 
             Step::Account => self.handle_account_key(key),
 
+            Step::GitAsk => match code {
+                KeyCode::Char('y') | KeyCode::Char('Y') if self.git_config_prompt => {
+                    self.git_import_config = true;
+                    self.git_config = None;
+                    self.git_config_warning = None;
+                    match host::git_global_config() {
+                        Some((_, config)) if !config.trim().is_empty() => {
+                            self.git_config = Some(config);
+                        }
+                        _ => {
+                            self.git_import_config = false;
+                            self.git_config_warning =
+                                Some("Git config wasn't sent - use Inject to add it.".into());
+                        }
+                    }
+                    self.error = None;
+                    self.step = Step::GuiAsk;
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') if self.git_config_prompt => {
+                    self.git_import_config = false;
+                    self.git_config = None;
+                    self.git_config_warning = None;
+                    self.error = None;
+                    self.step = Step::GuiAsk;
+                }
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.git = true;
+                    self.git_config_prompt = true;
+                    self.error = None;
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.git = false;
+                    self.git_import_config = false;
+                    self.git_config_prompt = false;
+                    self.git_config = None;
+                    self.git_config_warning = None;
+                    self.error = None;
+                    self.step = Step::GuiAsk;
+                }
+                KeyCode::Esc | KeyCode::Char('h') => {
+                    if self.git_config_prompt {
+                        self.git_config_prompt = false;
+                    } else {
+                        self.step = Step::Account;
+                    }
+                }
+                _ => {}
+            },
+
             Step::GuiAsk => match code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
                     self.gui = true;
@@ -3529,7 +3602,7 @@ impl App {
                     self.step = Step::EditorAsk;
                 }
                 KeyCode::Esc | KeyCode::Char('h') => {
-                    self.step = Step::Account;
+                    self.step = Step::GitAsk;
                 }
                 _ => {}
             },
@@ -3564,7 +3637,7 @@ impl App {
                     self.step = Step::ToolAdd;
                 }
                 KeyCode::Enter | KeyCode::Char('l') => self.step = Step::Packages,
-                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::GuiAsk,
+                KeyCode::Esc | KeyCode::Char('h') => self.step = Step::EditorAsk,
                 _ => {}
             },
 
@@ -3612,7 +3685,7 @@ impl App {
                     self.enter_filename_step();
                 }
                 KeyCode::Esc | KeyCode::Char('h') => {
-                    self.step = Step::Account;
+                    self.step = Step::ToolSelect;
                 }
                 _ => {}
             },
@@ -3910,7 +3983,12 @@ impl App {
                 KeyCode::Enter => match self.credentials_error() {
                     None => {
                         self.error = None;
-                        self.step = Step::GuiAsk;
+                        self.git = false;
+                        self.git_import_config = false;
+                        self.git_config_prompt = false;
+                        self.git_config = None;
+                        self.git_config_warning = None;
+                        self.step = Step::GitAsk;
                     }
                     Some((field, message)) => {
                         self.account_field = field;
@@ -4660,6 +4738,80 @@ mod tests {
         assert_eq!(app.step, Step::Network);
         drop(app);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn the_git_step_asks_two_questions_and_backs_out() {
+        let (registry, path) = temp_registry("git-step");
+        let mut app = App::with_registry(vec![], Some(registry));
+
+        // git: no goes straight on
+        app.step = Step::GitAsk;
+        app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(app.step, Step::GuiAsk);
+        assert!(!app.git);
+
+        // git: yes opens the config question; Esc backs out one question
+        app.step = Step::GitAsk;
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(app.git);
+        assert!(app.git_config_prompt);
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.git_config_prompt);
+        assert_eq!(app.step, Step::GitAsk);
+
+        // the git question backs to Account
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.step, Step::Account);
+
+        // config: no still continues to the GUI question
+        app.step = Step::GitAsk;
+        app.git_config_prompt = true;
+        app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(app.step, Step::GuiAsk);
+        assert!(!app.git_import_config);
+        drop(app);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn importing_the_git_config_reads_the_host_file() {
+        let dir =
+            std::env::temp_dir().join(format!("silicon-box-git-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("gitconfig");
+        std::fs::write(&config, "[user]\n\tname = Test\n").unwrap();
+        std::env::set_var("GIT_CONFIG_GLOBAL", &config);
+
+        let (registry, path) = temp_registry("git-import");
+        let mut app = App::with_registry(vec![], Some(registry));
+        app.step = Step::GitAsk;
+        app.handle_key(key(KeyCode::Char('y')));
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(app.step, Step::GuiAsk);
+        assert!(app.git_import_config);
+        assert_eq!(app.git_config.as_deref(), Some("[user]\n\tname = Test\n"));
+        assert_eq!(app.git_config_warning, None);
+
+        // a missing config warns instead of failing
+        std::env::set_var("GIT_CONFIG_GLOBAL", dir.join("missing"));
+        app.step = Step::GitAsk;
+        app.git_config_prompt = true;
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(app.step, Step::GuiAsk);
+        assert!(!app.git_import_config);
+        assert_eq!(app.git_config, None);
+        assert!(app
+            .git_config_warning
+            .as_deref()
+            .unwrap()
+            .contains("use Inject"));
+
+        std::env::remove_var("GIT_CONFIG_GLOBAL");
+        drop(app);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

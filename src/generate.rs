@@ -102,6 +102,10 @@ pub struct Options {
     pub disk_name: String,
     /// where the Arch ISO is kept (templates look there first)
     pub iso_dir: PathBuf,
+    /// git was requested for the VM
+    pub git: bool,
+    /// the host's global git config, copied into the VM user's home
+    pub git_config: Option<String>,
 }
 
 pub fn generate(options: &Options, usbs: &[&UsbDevice], out: &Path) -> io::Result<Vec<PathBuf>> {
@@ -175,7 +179,8 @@ sudo -u {user} -H /home/{user}/.opencode/bin/opencode --version
         .replace(
             "@PACKAGE_SETUP@",
             &package_setup(&packages_to_install, &options.username),
-        );
+        )
+        .replace("@GIT_SETUP@", &git_setup(options));
 
     let resolv_fix = if options.net.needs_network() {
         "rm -f \"$MNT/etc/resolv.conf\"\nln -s /run/systemd/resolve/stub-resolv.conf \"$MNT/etc/resolv.conf\"\n"
@@ -1032,6 +1037,41 @@ fn package_setup(packages: &[PackageCheck], username: &str) -> String {
     script
 }
 
+/// Write the host's global git config into the VM user's home. A failure
+/// only warns: the VM install must still succeed.
+fn git_setup(options: &Options) -> String {
+    if !options.git {
+        return String::new();
+    }
+    let mut script = String::from("echo '### [target] git'\n");
+    let Some(config) = options
+        .git_config
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+    else {
+        return script;
+    };
+    let delimiter = heredoc_delimiter(config);
+    let mut text = config.to_string();
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    script.push_str(&format!(
+        "cat > /home/{user}/.gitconfig <<'{delimiter}' || echo '!! git config was not copied into the VM - use Inject to add it'\n{text}{delimiter}\nchown {user}:{user} /home/{user}/.gitconfig 2>/dev/null || true\n",
+        user = options.username
+    ));
+    script
+}
+
+/// A heredoc delimiter that does not appear in the config text.
+fn heredoc_delimiter(text: &str) -> String {
+    let mut delimiter = String::from("SILICONBOX_GITCONFIG_EOF");
+    while text.lines().any(|line| line.trim() == delimiter) {
+        delimiter.push('_');
+    }
+    delimiter
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1056,6 +1096,8 @@ mod tests {
             }),
             disk_name: "vm.qcow2".into(),
             iso_dir: default_iso_dir(),
+            git: false,
+            git_config: None,
         }
     }
 
@@ -1659,6 +1701,73 @@ mod tests {
             )));
             assert!(!script.contains("@ISO_DIR@"));
         }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn git_config_is_written_into_the_vm() {
+        let dir = out_dir("git-config");
+        let mut opts = options(NetMode::InternetOnly);
+        opts.git = true;
+        opts.git_config = Some("[user]\n\tname = Test\n".into());
+        generate(&opts, &[], &dir).unwrap();
+
+        let install = fs::read_to_string(dir.join("install-vm.sh")).unwrap();
+        assert!(install.contains("### [target] git'"));
+        assert!(install.contains("cat > /home/opencode/.gitconfig <<'SILICONBOX_GITCONFIG_EOF'"));
+        assert!(install.contains("chown opencode:opencode /home/opencode/.gitconfig"));
+        assert!(install.contains("[user]\n\tname = Test\n"));
+        // a copy failure warns, it never aborts the install
+        assert!(install.contains("!! git config was not copied into the VM - use Inject"));
+
+        let out = std::process::Command::new("bash")
+            .arg("-n")
+            .arg(dir.join("install-vm.sh"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "install-vm.sh failed to parse:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_config_line_matching_the_delimiter_is_escaped() {
+        let config = "before\nSILICONBOX_GITCONFIG_EOF\nafter\n";
+        assert_eq!(heredoc_delimiter(config), "SILICONBOX_GITCONFIG_EOF_");
+        assert_eq!(heredoc_delimiter("[user]\n"), "SILICONBOX_GITCONFIG_EOF");
+
+        let dir = out_dir("git-config-collision");
+        let mut opts = options(NetMode::InternetOnly);
+        opts.git = true;
+        opts.git_config = Some(config.into());
+        generate(&opts, &[], &dir).unwrap();
+        let install = fs::read_to_string(dir.join("install-vm.sh")).unwrap();
+        assert!(install.contains("<<'SILICONBOX_GITCONFIG_EOF_'"));
+        let out = std::process::Command::new("bash")
+            .arg("-n")
+            .arg(dir.join("install-vm.sh"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "install-vm.sh failed to parse:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn without_git_there_is_no_git_section() {
+        let dir = out_dir("no-git");
+        let mut opts = options(NetMode::InternetOnly);
+        opts.git_config = Some("[user]\n\tname = Test\n".into());
+        generate(&opts, &[], &dir).unwrap();
+        let install = fs::read_to_string(dir.join("install-vm.sh")).unwrap();
+        assert!(!install.contains("### [target] git'"));
+        assert!(!install.contains("gitconfig"));
         fs::remove_dir_all(&dir).unwrap();
     }
 

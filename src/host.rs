@@ -1,5 +1,7 @@
 //! Facts about the host machine, read without extra dependencies.
 
+use std::path::{Path, PathBuf};
+
 /// Total physical RAM in GiB, or `None` when it cannot be detected.
 pub fn total_ram_gib() -> Option<u64> {
     #[cfg(target_os = "linux")]
@@ -29,6 +31,41 @@ pub fn total_ram_gib() -> Option<u64> {
 /// Half of the host RAM: the most a VM gets without asking first.
 pub fn ram_limit_gib(total: u64) -> u64 {
     total / 2
+}
+
+/// The global git config file and its contents, when the host has one.
+/// `$GIT_CONFIG_GLOBAL` wins, then `~/.gitconfig`, then the XDG config.
+pub fn git_global_config() -> Option<(PathBuf, String)> {
+    if let Some(path) = std::env::var_os("GIT_CONFIG_GLOBAL") {
+        // like git: an explicit path wins, there is no fallback
+        let path = PathBuf::from(path);
+        return std::fs::read_to_string(&path).ok().map(|text| (path, text));
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+    read_first_config(&git_config_candidates(&home, xdg.as_deref()))
+}
+
+/// Where git looks for the global config, in order.
+pub fn git_config_candidates(home: &Path, xdg: Option<&Path>) -> Vec<PathBuf> {
+    let xdg_config = match xdg {
+        Some(xdg) => xdg.join("git").join("config"),
+        None => home.join(".config").join("git").join("config"),
+    };
+    vec![home.join(".gitconfig"), xdg_config]
+}
+
+/// First readable file wins; unreadable ones are skipped.
+fn read_first_config(paths: &[PathBuf]) -> Option<(PathBuf, String)> {
+    for path in paths {
+        if !path.is_file() {
+            continue;
+        }
+        if let Ok(text) = std::fs::read_to_string(path) {
+            return Some((path.clone(), text));
+        }
+    }
+    None
 }
 
 /// KiB to GiB, rounded to the nearest GiB: MemTotal is a bit under the
@@ -69,5 +106,45 @@ mod tests {
         assert_eq!(ram_limit_gib(16), 8);
         assert_eq!(ram_limit_gib(12), 6);
         assert_eq!(ram_limit_gib(7), 3);
+    }
+
+    #[test]
+    fn git_config_candidates_follow_git() {
+        let home = Path::new("/home/me");
+        assert_eq!(
+            git_config_candidates(home, Some(Path::new("/xdg"))),
+            vec![
+                PathBuf::from("/home/me/.gitconfig"),
+                PathBuf::from("/xdg/git/config"),
+            ]
+        );
+        assert_eq!(
+            git_config_candidates(home, None)[1],
+            PathBuf::from("/home/me/.config/git/config")
+        );
+    }
+
+    #[test]
+    fn reads_the_first_existing_git_config() {
+        let dir =
+            std::env::temp_dir().join(format!("silicon-box-gitconfig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let xdg = dir.join("xdg");
+        std::fs::create_dir_all(xdg.join("git")).unwrap();
+        let paths = git_config_candidates(&dir, Some(&xdg));
+
+        assert_eq!(read_first_config(&paths), None);
+
+        std::fs::write(&paths[1], "[user]\n\tname = XDG\n").unwrap();
+        assert_eq!(
+            read_first_config(&paths),
+            Some((paths[1].clone(), "[user]\n\tname = XDG\n".into()))
+        );
+
+        // ~/.gitconfig wins over the XDG one
+        std::fs::write(&paths[0], "[user]\n\tname = Home\n").unwrap();
+        assert_eq!(read_first_config(&paths).unwrap().0, paths[0]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

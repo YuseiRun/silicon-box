@@ -110,6 +110,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 Step::UsbAsk => draw_usb_ask(frame, app, cols[0]),
                 Step::UsbSelect => draw_usb_select(frame, app, cols[0]),
                 Step::Account => draw_account(frame, app, cols[0]),
+                Step::GitAsk => draw_git_ask(frame, app, cols[0]),
                 Step::GuiAsk => draw_gui_ask(frame, app, cols[0]),
                 Step::EditorAsk => draw_editor_ask(frame, app, cols[0]),
                 Step::ToolSelect => draw_tool_select(frame, app, cols[0]),
@@ -376,10 +377,11 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         }
         Step::InjectPaths => "type paths   Tab: complete   Enter: check / continue   h/Esc: back",
         Step::InjectDest => "type a path   Enter: inject   h/Esc: back",
-        Step::DiskSize => "Enter: next   Esc: quit   Ctrl-U: clear",
+        Step::DiskSize => "Enter: next   h/Esc: back   Ctrl-U: clear",
         Step::RamSize => "Enter: next   h/Esc: back   Ctrl-U: clear",
         Step::Network => "j/k: choose   Enter: next   h/Esc: back",
         Step::UsbAsk => "y/n   h/Esc: back",
+        Step::GitAsk => "y/n   h/Esc: back",
         Step::GuiAsk => "y/n   h/Esc: back",
         Step::EditorAsk => "j/k: choose   Enter: next   h/Esc: back",
         Step::ToolSelect => "j/k: choose   a: add a package   Enter: next   h/Esc: back",
@@ -892,7 +894,7 @@ fn draw_profile_select(frame: &mut Frame, app: &App, area: Rect) {
     let rows = Layout::vertical([Constraint::Length(3), Constraint::Min(1)]).split(area);
     frame.render_widget(
         Paragraph::new(vec![
-            heading("Step 1/12 - Profile"),
+            heading("Step 1/13 - Profile"),
             Line::from(Span::styled(
                 "Pick the defaults this VM starts from; the wizard is pre-filled from it.",
                 dim(),
@@ -1444,7 +1446,7 @@ fn ram_host_lines(app: &App, show_requirement: bool) -> Vec<Line<'static>> {
 
 fn draw_ram(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 3/12 - RAM"),
+        heading("Step 3/13 - RAM"),
         Line::from(""),
         Line::from("How much RAM should the VM get?"),
         Line::from(""),
@@ -1493,7 +1495,7 @@ fn draw_edit_memory(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_disk_size(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 2/12 - Disk size"),
+        heading("Step 2/13 - Disk size"),
         Line::from(""),
         Line::from("How large should the VM disk be?"),
         Line::from(""),
@@ -1543,7 +1545,7 @@ fn draw_net_list(frame: &mut Frame, app: &App, area: Rect, title: &str) {
 fn draw_network(frame: &mut Frame, app: &App, area: Rect) {
     let rows = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).split(area);
     frame.render_widget(
-        Paragraph::new(vec![heading("Step 4/12 - Network access"), Line::from("")]),
+        Paragraph::new(vec![heading("Step 4/13 - Network access"), Line::from("")]),
         rows[0],
     );
     draw_net_list(frame, app, rows[1], "Network access");
@@ -1602,7 +1604,7 @@ fn draw_edit_menu(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_usb_ask(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 5/12 - USB devices"),
+        heading("Step 5/13 - USB devices"),
         Line::from(""),
         Line::from("Do you need access to specific USB devices?"),
         Line::from(""),
@@ -1797,7 +1799,7 @@ fn draw_account(frame: &mut Frame, app: &mut App, area: Rect) {
     .split(area);
 
     frame.render_widget(
-        Paragraph::new(vec![heading("Step 6/12 - Account"), Line::from("")]),
+        Paragraph::new(vec![heading("Step 6/13 - Account"), Line::from("")]),
         rows[0],
     );
 
@@ -1992,9 +1994,49 @@ fn package_line(package: &PackageCheck) -> Line<'static> {
     ])
 }
 
+fn draw_git_ask(frame: &mut Frame, app: &App, area: Rect) {
+    let mut lines = vec![
+        heading("Step 7/13 - Git"),
+        Line::from(""),
+        Line::from("Do you want to use git in the VM?"),
+        Line::from(""),
+    ];
+    if app.git_config_prompt {
+        lines.push(Line::from(vec![
+            Span::raw("  git: "),
+            Span::styled("yes", accent().add_modifier(Modifier::BOLD)),
+        ]));
+        lines.push(Line::from(""));
+        lines.push(Line::from(
+            "Import your global git config (~/.gitconfig) into the VM?",
+        ));
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(vec![
+        Span::raw("  "),
+        Span::styled("[y]", accent().add_modifier(Modifier::BOLD)),
+        Span::raw(" yes     "),
+        Span::styled("[n]", accent().add_modifier(Modifier::BOLD)),
+        Span::raw(" no"),
+    ]));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "git is installed on every VM; the config is copied into your home folder.",
+        dim(),
+    )));
+    if let Some(warning) = &app.git_config_warning {
+        lines.push(Line::from(Span::styled(
+            warning.clone(),
+            Style::default().fg(theme::theme().warning),
+        )));
+    }
+    push_error(&mut lines, app);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
 fn draw_gui_ask(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 7/12 - GUI application"),
+        heading("Step 8/13 - GUI application"),
         Line::from(""),
         Line::from("Do you plan on making a GUI application?"),
         Line::from(""),
@@ -2023,7 +2065,7 @@ fn draw_editor_ask(frame: &mut Frame, app: &App, area: Rect) {
     let rows = Layout::vertical([Constraint::Length(3), Constraint::Min(1)]).split(area);
     frame.render_widget(
         Paragraph::new(vec![
-            heading("Step 8/12 - Editor"),
+            heading("Step 9/13 - Editor"),
             Line::from(""),
             Line::from("Which editor should the VM get?"),
         ]),
@@ -2054,7 +2096,7 @@ fn draw_tool_select(frame: &mut Frame, app: &App, area: Rect) {
     .split(area);
     frame.render_widget(
         Paragraph::new(vec![
-            heading("Step 9/12 - AI coding tool"),
+            heading("Step 10/13 - AI coding tool"),
             Line::from(""),
             Line::from(Span::styled(
                 if app.tools_loading {
@@ -2141,7 +2183,7 @@ fn draw_tool_add(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_packages(frame: &mut Frame, app: &App, area: Rect) {
     let lines = vec![
-        heading("Step 10/12 - Packages"),
+        heading("Step 11/13 - Packages"),
         Line::from(""),
         Line::from("Extra packages to install (comma separated, optional):"),
         Line::from(""),
@@ -2166,7 +2208,7 @@ fn draw_packages(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_filename(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 11/12 - Launch script"),
+        heading("Step 12/13 - Launch script"),
         Line::from(""),
         Line::from("Name of the script that will boot the VM:"),
         Line::from(""),
@@ -2202,7 +2244,7 @@ fn draw_filename(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_nickname(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 12/12 - Nickname"),
+        heading("Step 13/13 - Nickname"),
         Line::from(""),
         Line::from("Nickname shown in the VM lists:"),
         Line::from(""),
@@ -2396,6 +2438,16 @@ fn draw_confirm(frame: &mut Frame, app: &App, area: Rect) {
         "Auto login",
         if app.autologin { "yes" } else { "no" },
     ));
+    let git = if !app.git {
+        "no".to_string()
+    } else if app.git_import_config && app.git_config.is_some() {
+        "yes (global config imported)".to_string()
+    } else if app.git_config_warning.is_some() {
+        "yes (config not sent - use Inject)".to_string()
+    } else {
+        "yes".to_string()
+    };
+    lines.push(recap_line("Git", &git));
     lines.push(recap_line(
         "GUI tools",
         if app.gui {
@@ -2437,6 +2489,12 @@ fn draw_confirm(frame: &mut Frame, app: &App, area: Rect) {
         Span::styled("s", accent().add_modifier(Modifier::BOLD)),
         Span::raw(" = only save the scripts"),
     ]));
+    if let Some(warning) = &app.git_config_warning {
+        lines.push(Line::from(Span::styled(
+            warning.clone(),
+            Style::default().fg(theme::theme().warning),
+        )));
+    }
     push_error(&mut lines, app);
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
@@ -2694,6 +2752,13 @@ fn draw_done(frame: &mut Frame, app: &App, area: Rect) {
         )));
         lines.push(Line::from(""));
     }
+    if let Some(warning) = &app.git_config_warning {
+        lines.push(Line::from(Span::styled(
+            warning.clone(),
+            Style::default().fg(theme::theme().warning),
+        )));
+        lines.push(Line::from(""));
+    }
     if let Some(old) = &app.iso_removal_prompt {
         lines.push(Line::from(Span::styled(
             format!("Remove the old ISO {}?", old.display()),
@@ -2937,6 +3002,33 @@ mod tests {
         let text = render(&mut app);
         assert!(text.contains("Use it anyway?"));
         assert!(text.contains("[y]"));
+    }
+
+    #[test]
+    fn git_step_renders_both_questions() {
+        let mut app = app_at(Step::GitAsk);
+        let text = render(&mut app);
+        assert!(text.contains("use git in the VM"));
+        assert!(!text.contains("Import your global"));
+
+        app.git_config_prompt = true;
+        let text = render(&mut app);
+        assert!(text.contains("Import your global git config"));
+    }
+
+    #[test]
+    fn confirm_recaps_git_and_its_warning() {
+        let mut app = app_at(Step::Confirm);
+        app.git = true;
+        app.git_import_config = true;
+        app.git_config = Some("[user]\n\tname = Test\n".into());
+        let text = render(&mut app);
+        assert!(text.contains("global config imported"));
+
+        app.git_config = None;
+        app.git_config_warning = Some("Git config wasn't sent - use Inject to add it.".into());
+        let text = render(&mut app);
+        assert!(text.contains("use Inject"));
     }
 
     #[test]

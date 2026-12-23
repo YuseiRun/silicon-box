@@ -136,15 +136,18 @@ you to ask AI to do it at that path.
 6. **Account**: username, password, root password, auto login
    (passwords are masked; the eye toggle reveals them - click it or press
    Space in normal mode)
-7. **GUI application?** - if yes, `weston` + `mesa` are installed;
+7. **Git** - whether to use git in the VM; if yes, whether to import your
+   global git config (`~/.gitconfig`) into the VM. A config that cannot be
+   read is only a warning, not a failure: use **Inject** to add it later
+8. **GUI application?** - if yes, `weston` + `mesa` are installed;
    Weston Headless (`weston --backend=headless-backend.so`) is the
    recommended way to test GUI apps headlessly and take screenshots
-8. **Extra packages** - comma separated; they are resolved inside the VM
+9. **Extra packages** - comma separated; they are resolved inside the VM
    (pacman first, then the AUR) and a broken one is skipped
-9. **Launch script name** - defaults to `run-{SIZE}GB-{A|I|L|N}.sh`
-   (A=All, I=Internet only, L=LAN only, N=None); existing files get a
-   `-1`, `-2`, ... suffix
-10. **Confirm** - then the TUI runs the install and streams the progress
+10. **Launch script name** - defaults to `run-{SIZE}GB-{A|I|L|N}.sh`
+    (A=All, I=Internet only, L=LAN only, N=None); existing files get a
+    `-1`, `-2`, ... suffix
+11. **Confirm** - then the TUI runs the install and streams the progress
 
 Navigation is vim-flavoured: `j`/`k` move, `h`/Esc go back, `g`/`G` jump.
 On the account screen `Esc` switches between INSERT and NORMAL mode,

@@ -1,4 +1,6 @@
-# silicon-box <img src="silicon-box.gif" alt="silicon-box demo" height="48">
+<img src="silicon-box.gif" alt="silicon-box demo" height="48">
+
+# silicon-box
 
 A small [ratatui](https://ratatui.rs) TUI that builds and manages QEMU VMs
 for running AI coding agents.
@@ -41,7 +43,10 @@ Windows.
 ## Requirements
 
 Building:
-- Rust toolchain (`cargo`, `rustc`) and a C toolchain (`cc`) - SQLite is bundled and compiled
+- Rust toolchain (`cargo`, `rustc`) 
+- C toolchain (`cc`) 
+- SQLite is bundled and compiled
+- QEMU version = 11.1.3 (other versions may work, but this has been tested on this version)
 
 Running / creating VMs:
 - QEMU: `qemu-system-x86_64` and `qemu-img`

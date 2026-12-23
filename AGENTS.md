@@ -2,6 +2,13 @@
 
 Guidance for agents working on silicon-box.
 
+## Rust edition and module layout
+
+- The crate uses Rust 2024 (`edition = "2024"` in `Cargo.toml`).
+- Do not create `mod.rs` files. For submodules, use `src/foo.rs` next to a
+  `src/foo/` directory (e.g. `src/foo/bar.rs`) instead; flat `src/*.rs`
+  modules are fine too.
+
 ## Testing
 
 - When creating new code, make sure there are tests that touch it.

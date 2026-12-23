@@ -4836,7 +4836,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let config = dir.join("gitconfig");
         std::fs::write(&config, "[user]\n\tname = Test\n").unwrap();
-        std::env::set_var("GIT_CONFIG_GLOBAL", &config);
+        // SAFETY: this is the only test that touches GIT_CONFIG_GLOBAL, and
+        // nothing else reads it while it is set.
+        unsafe { std::env::set_var("GIT_CONFIG_GLOBAL", &config) };
 
         let (registry, path) = temp_registry("git-import");
         let mut app = App::with_registry(vec![], Some(registry));
@@ -4849,7 +4851,8 @@ mod tests {
         assert_eq!(app.git_config_warning, None);
 
         // a missing config warns instead of failing
-        std::env::set_var("GIT_CONFIG_GLOBAL", dir.join("missing"));
+        // SAFETY: as above; the value is only read by this test.
+        unsafe { std::env::set_var("GIT_CONFIG_GLOBAL", dir.join("missing")) };
         app.step = Step::GitAsk;
         app.git_config_prompt = true;
         app.handle_key(key(KeyCode::Char('y')));
@@ -4862,7 +4865,8 @@ mod tests {
             .unwrap()
             .contains("use Inject"));
 
-        std::env::remove_var("GIT_CONFIG_GLOBAL");
+        // SAFETY: as above; the test is done reading the variable.
+        unsafe { std::env::remove_var("GIT_CONFIG_GLOBAL") };
         drop(app);
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();

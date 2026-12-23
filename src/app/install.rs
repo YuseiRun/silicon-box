@@ -1,0 +1,385 @@
+//! Draining installer output and finishing a job.
+
+use super::paths::*;
+use super::*;
+
+impl App {
+    /// Drain installer messages; switch to the Done screen when it exits.
+    pub fn poll_install(&mut self) {
+        let mut done = false;
+        let mut finished_job = None;
+        let mut success = false;
+        if let Some(state) = self.install.as_mut() {
+            while let Ok(msg) = state.rx.try_recv() {
+                match msg {
+                    InstallMsg::Line(line) => {
+                        if let Some(stage) = stage_for_line(state.job, &line) {
+                            if stage > state.current {
+                                state.current = stage;
+                            }
+                        }
+                        let line = sanitize(&line);
+                        if !line.is_empty() {
+                            state.log.push(line);
+                            // the VM creation log is kept whole: it is
+                            // written to a file when the install fails
+                            if state.job != Job::Install && state.log.len() > 2000 {
+                                state.log.remove(0);
+                            }
+                        }
+                    }
+                    InstallMsg::Done(result) => {
+                        success = result.is_ok();
+                        if success {
+                            state.current = state.job.stages().len() - 1;
+                        }
+                        finished_job = Some(state.job);
+                        state.result = Some(result);
+                        done = true;
+                    }
+                }
+            }
+        }
+        if done {
+            let extract_failed = finished_job == Some(Job::Extract) && !success;
+            if finished_job == Some(Job::Extract) {
+                if let Some(registry) = &self.registry {
+                    let vm_path = self
+                        .found_vm
+                        .as_ref()
+                        .map(|(path, _)| path.clone())
+                        .unwrap_or_default();
+                    let _ = registry.add_extraction(
+                        &vm_path,
+                        &self.extract_path,
+                        &self.extract_dest,
+                        success,
+                    );
+                }
+            }
+            if extract_failed {
+                // stay in the app so the path can be changed and retried
+                self.extract_tail = self
+                    .install
+                    .as_ref()
+                    .map(|state| state.log.iter().rev().take(6).rev().cloned().collect())
+                    .unwrap_or_default();
+                self.reload_extractions();
+                self.extract_index = 0;
+                self.extract_input_focus = true;
+                self.error = Some(format!(
+                    "Could not extract at {}. Ask AI to extract it - this application cannot do it at this point.",
+                    self.extract_path
+                ));
+                self.step = Step::ExtractPath;
+                return;
+            }
+            if finished_job == Some(Job::Install) && !success {
+                self.cleanup_failed_install();
+            }
+            self.step = Step::Done;
+            if success {
+                match finished_job {
+                    Some(Job::Expand) => self.found_vm = disk::find_vm(&self.work_dir()),
+                    Some(Job::Install) => {
+                        if let Some(registry) = &self.registry {
+                            let name = if self.nickname_input.trim().is_empty() {
+                                self.script_name.trim_end_matches(".sh").to_string()
+                            } else {
+                                self.nickname_input.trim().to_string()
+                            };
+                            let path = self.wizard_disk_path();
+                            let path = path.canonicalize().unwrap_or(path);
+                            let _ = registry.add_vm(&name, &path);
+                        }
+                        self.refresh_vms();
+                    }
+                    _ => {}
+                }
+
+                // the ISO was swapped: remember the old one until the user
+                // answers the remove prompt after the next appliance boot
+                if finished_job != Some(Job::UpdateIso) {
+                    if let Some(old) = self.registry.as_ref().and_then(|r| r.iso_old()) {
+                        self.iso_removal_prompt = Some(old);
+                    }
+                }
+            }
+            if finished_job == Some(Job::UpdateIso) {
+                let old = self.pending_iso_old.take();
+                if let (Some(old), Some(registry)) = (old, &self.registry) {
+                    if old.is_file() {
+                        let _ = registry.set_iso_old(Some(&old));
+                    }
+                }
+                self.iso_local_date = self
+                    .local_iso()
+                    .and_then(|path| generate::iso_build_date(&path));
+            }
+            if success && finished_job == Some(Job::Install) {
+                let count = self.selected_usb_count();
+                if count > 0 {
+                    let out = self.wizard_vm_dir();
+                    let nickname = self.vm_file_stem();
+                    self.ask_usb_rule(&out, &nickname, count);
+                }
+            }
+        }
+    }
+
+    /// After a failed VM creation: drop the half-written disk (unless an
+    /// older image was already there) and keep the whole installer log next
+    /// to the VM as NICKNAME.log (NICKNAME-1.log, ... when the name is taken).
+    pub(super) fn cleanup_failed_install(&mut self) {
+        self.install_disk_removed = false;
+        if !self.install_disk_existed {
+            self.install_disk_removed = std::fs::remove_file(self.wizard_disk_path()).is_ok();
+        }
+        let log = self
+            .install
+            .as_ref()
+            .map(|state| {
+                let mut text = state.log.join("\n");
+                if let Some(Err(err)) = &state.result {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(&format!("error: {err}"));
+                }
+                text
+            })
+            .unwrap_or_default();
+        let path = unique_log_path(&self.wizard_vm_dir(), &self.vm_file_stem());
+        if std::fs::write(&path, format!("{log}\n")).is_ok() {
+            self.install_log_saved = Some(path);
+        }
+        self.confirm_delete_scripts = self
+            .generated
+            .as_ref()
+            .is_some_and(|files| !files.is_empty());
+    }
+
+    /// Called by the main loop after the VM process exits.
+    pub fn set_run_finished(&mut self, status: std::io::Result<std::process::ExitStatus>) {
+        match status {
+            Ok(status) if status.success() => self.error = None,
+            Ok(status) => self.error = Some(format!("VM exited with {status}")),
+            Err(err) => self.error = Some(format!("failed to run the VM: {err}")),
+        }
+        self.refresh_vms();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::*;
+    use super::*;
+
+    /// Attach a fake install to the app; the sender feeds it messages.
+    fn start_fake(app: &mut App, job: Job) -> mpsc::Sender<InstallMsg> {
+        let (tx, rx) = mpsc::channel();
+        app.install = Some(InstallState {
+            job,
+            current: 0,
+            log: Vec::new(),
+            rx,
+            result: None,
+        });
+        tx
+    }
+
+    #[test]
+    fn log_tracks_stages_and_keeps_the_last_lines() {
+        let mut temp = bare_app("install-log");
+        let app = &mut temp.app;
+        let tx = start_fake(app, Job::EditNet);
+
+        tx.send(InstallMsg::Line(">> booting the appliance".into()))
+            .unwrap();
+        tx.send(InstallMsg::Line("".into())).unwrap();
+        tx.send(InstallMsg::Line("\x1b[32mok\x1b[0m".into()))
+            .unwrap();
+        app.poll_install();
+        assert_eq!(app.install.as_ref().unwrap().current, 1);
+        assert_eq!(
+            app.install.as_ref().unwrap().log,
+            [">> booting the appliance", "ok"]
+        );
+
+        // the log of an appliance job is capped at 2000 lines
+        for n in 0..2100 {
+            tx.send(InstallMsg::Line(format!("line {n}"))).unwrap();
+        }
+        app.poll_install();
+        let log = &app.install.as_ref().unwrap().log;
+        assert_eq!(log.len(), 2000);
+        assert_eq!(log.last().unwrap(), "line 2099");
+    }
+
+    #[test]
+    fn success_finishes_the_screen() {
+        let mut temp = bare_app("install-ok");
+        let app = &mut temp.app;
+        write_qcow2(&app.work_dir().join("vm.qcow2"), 8);
+        let tx = start_fake(app, Job::Expand);
+
+        tx.send(InstallMsg::Done(Ok(()))).unwrap();
+        app.poll_install();
+        assert_eq!(app.step, Step::Done);
+        assert_eq!(
+            app.install.as_ref().unwrap().current,
+            EXPAND_STAGES.len() - 1
+        );
+        // the disk is looked up again after an expand
+        assert_eq!(app.found_vm.as_ref().unwrap().1, 8 << 30);
+    }
+
+    #[test]
+    fn install_success_registers_the_new_vm() {
+        let mut temp = temp_app("install-register");
+        let app = &mut temp.app;
+        app.nickname_input = "demo".into();
+        app.list_index = 5;
+        let tx = start_fake(app, Job::Install);
+
+        tx.send(InstallMsg::Done(Ok(()))).unwrap();
+        app.poll_install();
+        assert_eq!(app.step, Step::Done);
+        assert_eq!(app.list_index, 1, "list cursor is clamped after a refresh");
+        let vms = app.registry.as_ref().unwrap().vms().unwrap();
+        assert_eq!(vms.len(), 1);
+        assert_eq!(vms[0].name, "demo");
+    }
+
+    #[test]
+    fn install_success_without_nickname_uses_the_script_name() {
+        let mut temp = temp_app("install-script-name");
+        let app = &mut temp.app;
+        app.script_name = "run-10GB-I.sh".into();
+        let tx = start_fake(app, Job::Install);
+
+        tx.send(InstallMsg::Done(Ok(()))).unwrap();
+        app.poll_install();
+        let vms = app.registry.as_ref().unwrap().vms().unwrap();
+        assert_eq!(vms[0].name, "run-10GB-I");
+    }
+
+    #[test]
+    fn success_offers_to_remove_the_old_iso() {
+        let mut temp = temp_app("install-iso-prompt");
+        let app = &mut temp.app;
+        let old = temp.dir.join("archlinux-x86_64.iso.old-2026.12.01");
+        std::fs::write(&old, "iso").unwrap();
+        app.registry
+            .as_ref()
+            .unwrap()
+            .set_iso_old(Some(&old))
+            .unwrap();
+        let tx = start_fake(app, Job::EditNet);
+
+        tx.send(InstallMsg::Done(Ok(()))).unwrap();
+        app.poll_install();
+        assert_eq!(app.iso_removal_prompt, Some(old));
+    }
+
+    #[test]
+    fn iso_update_swaps_the_old_iso_record() {
+        let mut temp = temp_app("install-iso-update");
+        let app = &mut temp.app;
+        let old = temp.dir.join("archlinux-x86_64.iso.old-2026.12.01");
+        std::fs::write(&old, "iso").unwrap();
+        app.pending_iso_old = Some(old.clone());
+        // an old ISO recorded earlier is not offered for removal
+        app.registry
+            .as_ref()
+            .unwrap()
+            .set_iso_old(Some(&old))
+            .unwrap();
+        let tx = start_fake(app, Job::UpdateIso);
+
+        tx.send(InstallMsg::Done(Ok(()))).unwrap();
+        app.poll_install();
+        assert_eq!(app.step, Step::Done);
+        assert!(app.iso_removal_prompt.is_none());
+        assert_eq!(app.registry.as_ref().unwrap().iso_old(), Some(old));
+        assert!(app.pending_iso_old.is_none());
+
+        // a missing old file is not recorded
+        app.registry.as_ref().unwrap().set_iso_old(None).unwrap();
+        app.pending_iso_old = Some(temp.dir.join("gone.iso"));
+        let tx = start_fake(app, Job::UpdateIso);
+        tx.send(InstallMsg::Done(Ok(()))).unwrap();
+        app.poll_install();
+        assert_eq!(app.registry.as_ref().unwrap().iso_old(), None);
+    }
+
+    #[test]
+    fn extract_success_is_recorded() {
+        let mut temp = temp_app("install-extract-ok");
+        let app = &mut temp.app;
+        let disk = temp.dir.join("vm.qcow2");
+        write_qcow2(&disk, 4);
+        app.found_vm = Some((disk.clone(), 4 << 30));
+        app.extract_path = "/etc".into();
+        app.extract_dest = "out".into();
+        let tx = start_fake(app, Job::Extract);
+
+        tx.send(InstallMsg::Done(Ok(()))).unwrap();
+        app.poll_install();
+        assert_eq!(app.step, Step::Done);
+        let entries = app.registry.as_ref().unwrap().extractions(&disk).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].success);
+        assert_eq!(entries[0].path, "/etc");
+    }
+
+    #[test]
+    fn extract_failure_stays_on_the_path_screen() {
+        let mut temp = temp_app("install-extract-fail");
+        let app = &mut temp.app;
+        let disk = temp.dir.join("vm.qcow2");
+        write_qcow2(&disk, 4);
+        app.found_vm = Some((disk.clone(), 4 << 30));
+        app.extract_path = "/root/secret".into();
+        app.extract_dest = "out".into();
+        app.step = Step::Installing;
+        let tx = start_fake(app, Job::Extract);
+
+        for n in 0..10 {
+            tx.send(InstallMsg::Line(format!("error {n}"))).unwrap();
+        }
+        tx.send(InstallMsg::Done(Err("boom".into()))).unwrap();
+        app.poll_install();
+        assert_eq!(app.step, Step::ExtractPath);
+        assert!(app.error.as_ref().unwrap().contains("/root/secret"));
+        // only the last six log lines are kept for the retry screen
+        assert_eq!(
+            app.extract_tail,
+            [
+                "error 4", "error 5", "error 6", "error 7", "error 8", "error 9"
+            ]
+        );
+        assert!(app.extract_input_focus);
+        assert_eq!(app.extract_index, 0);
+        let entries = app.registry.as_ref().unwrap().extractions(&disk).unwrap();
+        assert!(!entries[0].success);
+    }
+
+    #[test]
+    fn run_finished_reports_the_exit() {
+        let mut temp = bare_app("run-finished");
+        let app = &mut temp.app;
+
+        let ok = std::process::Command::new("true").status().unwrap();
+        app.error = Some("old".into());
+        app.set_run_finished(Ok(ok));
+        assert!(app.error.is_none());
+
+        let bad = std::process::Command::new("false").status().unwrap();
+        app.set_run_finished(Ok(bad));
+        assert!(app.error.as_ref().unwrap().contains("VM exited"));
+
+        app.set_run_finished(Err(std::io::Error::other("nope")));
+        assert!(app.error.as_ref().unwrap().contains("failed to run the VM"));
+    }
+}

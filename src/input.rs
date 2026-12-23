@@ -416,4 +416,229 @@ mod tests {
         input.handle(key(KeyCode::Backspace), false);
         assert_eq!(input.value, "ab");
     }
+
+    #[test]
+    fn mode_labels_cover_every_mode() {
+        assert_eq!(Mode::Normal.label(), "NORMAL");
+        assert_eq!(Mode::Insert.label(), "INSERT");
+        assert_eq!(Mode::Visual.label(), "VISUAL");
+        assert_eq!(Mode::VisualLine.label(), "VISUAL LINE");
+        assert_eq!(Mode::VisualBlock.label(), "VISUAL BLOCK");
+    }
+
+    #[test]
+    fn plain_mode_edits_and_moves() {
+        let mut input = TextInput::new("ab");
+        // ctrl-u clears
+        input.handle(
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            false,
+        );
+        assert_eq!(input.value, "");
+        assert_eq!(input.cursor, 0);
+
+        input.handle(key(KeyCode::Char('x')), false);
+        input.handle(key(KeyCode::Char('y')), false);
+        assert_eq!(input.value, "xy");
+        input.handle(key(KeyCode::Left), false);
+        assert_eq!(input.cursor, 1);
+        input.handle(key(KeyCode::Home), false);
+        assert_eq!(input.cursor, 0);
+        input.handle(key(KeyCode::Backspace), false);
+        assert_eq!(input.value, "xy");
+        input.handle(key(KeyCode::End), false);
+        assert_eq!(input.cursor, 2);
+        input.handle(key(KeyCode::Right), false);
+        assert_eq!(input.cursor, 2);
+        // a key the input does not use is still swallowed
+        assert_eq!(input.handle(key(KeyCode::F(5)), false), Outcome::Handled);
+    }
+
+    #[test]
+    fn insert_mode_escape_and_submit() {
+        let mut input = TextInput::new("ab");
+        assert_eq!(input.handle(key(KeyCode::Enter), true), Outcome::Submit);
+        assert_eq!(input.handle(key(KeyCode::Esc), true), Outcome::Handled);
+        assert_eq!(input.mode, Mode::Normal);
+        // typing in insert mode still edits (at the cursor, which Esc clamped)
+        input.handle(key(KeyCode::Char('i')), true);
+        input.handle(key(KeyCode::Char('c')), true);
+        assert_eq!(input.value, "acb");
+    }
+
+    #[test]
+    fn normal_mode_motions_and_edits() {
+        let mut input = TextInput::new("hello world");
+        input.handle(key(KeyCode::Esc), true);
+
+        input.handle(key(KeyCode::Char('0')), true);
+        assert_eq!(input.cursor, 0);
+        input.handle(key(KeyCode::Char('l')), true);
+        assert_eq!(input.cursor, 1);
+        input.handle(key(KeyCode::Right), true);
+        assert_eq!(input.cursor, 2);
+        input.handle(key(KeyCode::Char('h')), true);
+        assert_eq!(input.cursor, 1);
+        input.handle(key(KeyCode::Left), true);
+        assert_eq!(input.cursor, 0);
+
+        input.handle(key(KeyCode::Char('w')), true);
+        assert_eq!(input.cursor, 6);
+        input.handle(key(KeyCode::Char('b')), true);
+        assert_eq!(input.cursor, 0);
+        input.handle(key(KeyCode::Char('$')), true);
+        assert_eq!(input.cursor, 10);
+        input.handle(key(KeyCode::End), true);
+        assert_eq!(input.cursor, 10);
+        input.handle(key(KeyCode::Home), true);
+        assert_eq!(input.cursor, 0);
+
+        // x deletes under the cursor
+        input.handle(key(KeyCode::Char('x')), true);
+        assert_eq!(input.value, "ello world");
+
+        // a appends after the cursor, A at the end, I at the start
+        input.handle(key(KeyCode::Char('a')), true);
+        assert_eq!(input.mode, Mode::Insert);
+        input.handle(key(KeyCode::Esc), true);
+        input.handle(key(KeyCode::Char('A')), true);
+        assert_eq!(input.cursor, input.len());
+        input.handle(key(KeyCode::Esc), true);
+        input.handle(key(KeyCode::Char('I')), true);
+        assert_eq!(input.cursor, 0);
+        input.handle(key(KeyCode::Esc), true);
+
+        // Enter submits, Esc cancels
+        assert_eq!(input.handle(key(KeyCode::Enter), true), Outcome::Submit);
+        assert_eq!(input.handle(key(KeyCode::Esc), true), Outcome::Cancel);
+
+        // V selects the whole line
+        input.handle(key(KeyCode::Char('V')), true);
+        assert_eq!(input.mode, Mode::VisualLine);
+        assert_eq!(input.selection(), Some((0, input.len())));
+    }
+
+    #[test]
+    fn normal_mode_l_stops_at_the_end() {
+        let mut input = TextInput::new("ab");
+        input.handle(key(KeyCode::Esc), true);
+        input.handle(key(KeyCode::Char('l')), true);
+        input.handle(key(KeyCode::Char('l')), true);
+        input.handle(key(KeyCode::Char('l')), true);
+        assert_eq!(input.cursor, 1);
+        input.handle(key(KeyCode::Char('a')), true);
+        assert_eq!(input.cursor, 2);
+    }
+
+    #[test]
+    fn visual_mode_keys() {
+        let mut input = TextInput::new("abcdef");
+        input.handle(key(KeyCode::Esc), true);
+        input.handle(key(KeyCode::Char('0')), true);
+        input.handle(key(KeyCode::Char('v')), true);
+        // selection with a cursor after the anchor
+        input.handle(key(KeyCode::Char('l')), true);
+        input.handle(key(KeyCode::Char('l')), true);
+        assert_eq!(input.selection(), Some((0, 3)));
+
+        input.handle(key(KeyCode::Char('h')), true);
+        input.handle(key(KeyCode::Left), true);
+        assert_eq!(input.cursor, 0);
+        input.handle(key(KeyCode::Char('l')), true);
+        input.handle(key(KeyCode::Right), true);
+        assert_eq!(input.cursor, 2);
+        input.handle(key(KeyCode::Char('0')), true);
+        assert_eq!(input.cursor, 0);
+        input.handle(key(KeyCode::Char('$')), true);
+        assert_eq!(input.cursor, 5);
+        input.handle(key(KeyCode::End), true);
+        assert_eq!(input.cursor, 5);
+        input.handle(key(KeyCode::Home), true);
+        assert_eq!(input.cursor, 0);
+        input.handle(key(KeyCode::Char('w')), true);
+        assert_eq!(input.cursor, 5);
+        input.handle(key(KeyCode::Char('b')), true);
+        assert_eq!(input.cursor, 0);
+
+        // switching between visual kinds
+        input.handle(key(KeyCode::Char('V')), true);
+        assert_eq!(input.mode, Mode::VisualLine);
+        assert_eq!(input.anchor, Some(0));
+        input.handle(key(KeyCode::Char('v')), true);
+        assert_eq!(input.mode, Mode::Visual);
+        input.handle(
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
+            true,
+        );
+        assert_eq!(input.mode, Mode::VisualBlock);
+
+        // y leaves the selection without changing the text
+        input.handle(key(KeyCode::Char('y')), true);
+        assert_eq!(input.mode, Mode::Normal);
+        assert_eq!(input.anchor, None);
+        assert_eq!(input.value, "abcdef");
+
+        // Esc leaves visual mode too
+        input.handle(key(KeyCode::Char('v')), true);
+        input.handle(key(KeyCode::Esc), true);
+        assert_eq!(input.mode, Mode::Normal);
+        assert_eq!(input.anchor, None);
+
+        // an unused key is swallowed
+        input.handle(key(KeyCode::Char('v')), true);
+        assert_eq!(input.handle(key(KeyCode::F(2)), true), Outcome::Handled);
+    }
+
+    #[test]
+    fn visual_line_selects_the_whole_line() {
+        let mut input = TextInput::new("abc");
+        input.handle(key(KeyCode::Esc), true);
+        input.handle(key(KeyCode::Char('V')), true);
+        assert_eq!(input.anchor, Some(0));
+        assert_eq!(input.cursor, 2);
+        assert_eq!(input.selection(), Some((0, 3)));
+    }
+
+    #[test]
+    fn selection_edges() {
+        let mut input = TextInput::new("");
+        // no anchor yet
+        assert_eq!(input.selection(), None);
+        // anchored but empty
+        input.anchor = Some(0);
+        assert_eq!(input.selection(), None);
+
+        input = TextInput::new("abc");
+        input.cursor = 5;
+        input.anchor = Some(1);
+        assert_eq!(input.selection(), Some((1, 3)));
+    }
+
+    #[test]
+    fn backspace_at_start_and_delete_at_end_are_noops() {
+        let mut input = TextInput::new("ab");
+        input.cursor = 0;
+        input.handle(key(KeyCode::Backspace), false);
+        assert_eq!(input.value, "ab");
+
+        input.cursor = 2;
+        input.handle(key(KeyCode::Esc), true);
+        assert_eq!(input.cursor, 1, "Esc clamps to the last char");
+        input.handle(key(KeyCode::Char('x')), true);
+        assert_eq!(input.value, "a");
+        assert_eq!(input.cursor, 0);
+    }
+
+    #[test]
+    fn word_motions_on_odd_text() {
+        // trailing spaces: w clamps to the last char
+        let mut input = TextInput::new("ab   ");
+        input.handle(key(KeyCode::Esc), true);
+        input.handle(key(KeyCode::Char('w')), true);
+        assert_eq!(input.cursor, 4);
+        // b from the very start stays put
+        input.handle(key(KeyCode::Char('b')), true);
+        input.handle(key(KeyCode::Char('b')), true);
+        assert_eq!(input.cursor, 0);
+    }
 }

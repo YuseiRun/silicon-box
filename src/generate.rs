@@ -1775,6 +1775,19 @@ mod tests {
                 shell_quote(&iso.display().to_string())
             )));
             assert!(!script.contains("@ISO_DIR@"));
+            // any script that boots QEMU does it headless, without a window
+            if script.contains("qemu-system-x86_64") {
+                assert!(
+                    script.contains("-display none"),
+                    "{} opens a QEMU window",
+                    file.display()
+                );
+                assert!(
+                    script.contains("-monitor none"),
+                    "{} has a monitor",
+                    file.display()
+                );
+            }
         }
         fs::remove_dir_all(&dir).unwrap();
     }

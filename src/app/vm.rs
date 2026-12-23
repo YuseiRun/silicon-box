@@ -240,7 +240,7 @@ impl App {
                     self.step = Step::ExtractPath;
                 }
                 3 => {
-                    self.inject_input.clear();
+                    self.inject_input = self.inject_start_input();
                     self.inject_items.clear();
                     self.inject_checked_for.clear();
                     self.inject_dest = self.default_inject_dest();
@@ -589,6 +589,7 @@ mod tests {
         press(app, KeyCode::Enter);
         assert_eq!(app.step, Step::InjectPaths);
         assert_eq!(app.inject_dest, "/home/sibox/inbox");
+        assert_eq!(app.inject_input, app.inject_start_input());
 
         // delete
         app.step = Step::VmMenu;

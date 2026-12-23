@@ -70,6 +70,14 @@ impl App {
         dir
     }
 
+    /// What the inject input starts with: the user's home folder. Pasting
+    /// files replaces it, so pasted paths never get the home dir added.
+    pub(super) fn inject_start_input(&self) -> String {
+        home_dir()
+            .map(|home| format!("{}/", home.display()))
+            .unwrap_or_default()
+    }
+
     /// Folder injected files go to by default: the inbox in the VM user's
     /// home (created when the VM is installed).
     pub(super) fn default_inject_dest(&self) -> String {
@@ -473,6 +481,62 @@ mod tests {
         // once something is typed, that segment is used instead
         app.inject_input = "/tmp/so".into();
         assert_eq!(app.inject_completion_input(), "/tmp/so");
+    }
+
+    #[test]
+    fn inject_input_starts_in_home_and_paste_replaces_it() {
+        let mut temp = safe_app("transfer-start-input");
+        let app = &mut temp.app;
+        let start = app.inject_start_input();
+        match home_dir() {
+            Some(home) => assert_eq!(start, format!("{}/", home.display())),
+            None => assert!(start.is_empty()),
+        }
+
+        // typing continues from the prefix
+        app.step = Step::InjectPaths;
+        app.inject_input = start.clone();
+        press(app, KeyCode::Char('x'));
+        assert_eq!(app.inject_input, format!("{start}x"));
+
+        // pasting replaces an untouched prefix: no home dir is added
+        app.inject_input = start.clone();
+        app.handle_paste("file.txt");
+        assert_eq!(app.inject_input, "file.txt, ");
+
+        // a prefix the user edited is kept
+        app.inject_input = format!("{start}typed/");
+        app.handle_paste("other.txt");
+        assert!(app.inject_input.starts_with(&format!("{start}typed/")));
+
+        let Some(home) = home_dir() else { return };
+        let start = format!("{}/", home.display());
+
+        // an absolute path under home loses the home prefix
+        app.inject_input = start.clone();
+        app.handle_paste(&format!("{start}projects/foo.txt"));
+        assert_eq!(app.inject_input, "projects/foo.txt, ");
+
+        // folders keep their trailing slash
+        app.inject_input = start.clone();
+        app.handle_paste(&format!("{start}Downloads/"));
+        assert_eq!(app.inject_input, "Downloads/, ");
+
+        // the home folder itself is kept
+        app.inject_input = start.clone();
+        app.handle_paste(&start);
+        assert_eq!(app.inject_input, format!("{start}, "));
+
+        // a lookalike path is not stripped
+        let lookalike = format!("{}2/notes.txt", start.trim_end_matches('/'));
+        app.inject_input = start.clone();
+        app.handle_paste(&lookalike);
+        assert_eq!(app.inject_input, format!("{lookalike}, "));
+
+        // a deeper input strips its own folder
+        app.inject_input = format!("{start}sub/");
+        app.handle_paste(&format!("{start}sub/a.txt"));
+        assert_eq!(app.inject_input, format!("{start}sub/a.txt, "));
     }
 
     #[test]

@@ -534,15 +534,45 @@ impl App {
     pub fn handle_paste(&mut self, text: &str) {
         match self.step {
             Step::InjectPaths => {
+                // the input opens in the home folder: pasted files replace
+                // that untouched prefix instead of getting it prepended
+                let start = self.inject_start_input();
+                if !start.is_empty() && self.inject_input == start {
+                    self.inject_input.clear();
+                }
                 let mut added = false;
                 for raw in text.split([',', '\n', '\r']) {
-                    let path = clean_pasted_path(raw);
+                    let mut path = clean_pasted_path(raw);
                     if path.is_empty() {
                         continue;
                     }
+                    // drop the folder the input already shows from the pasted
+                    // path, so $HOME is never added twice
+                    let segment = self
+                        .inject_input
+                        .rsplit(',')
+                        .next()
+                        .unwrap_or("")
+                        .trim_start()
+                        .to_string();
+                    let base = if segment.is_empty() {
+                        start.clone()
+                    } else {
+                        segment
+                    };
+                    if base.ends_with('/') {
+                        if let Some(rest) = path.strip_prefix(&base) {
+                            if !rest.is_empty() {
+                                path = rest.to_string();
+                            }
+                        }
+                    }
+                    // a name pasted after a trailing / extends that folder
+                    let extends_folder = self.inject_input.ends_with('/') && !path.starts_with('/');
                     if !self.inject_input.is_empty()
                         && !self.inject_input.ends_with(',')
                         && !self.inject_input.ends_with(' ')
+                        && !extends_folder
                     {
                         self.inject_input.push_str(", ");
                     }

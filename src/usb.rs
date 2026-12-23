@@ -128,7 +128,7 @@ mod tests {
         );
         // no product id: skipped
         entry(&base, "3-1", &[("idVendor", "9999")]);
-        // empty manufacturer falls back to the product name, no bus
+        // empty manufacturer falls back to the product name
         entry(
             &base,
             "3-2",
@@ -137,6 +137,19 @@ mod tests {
                 ("idProduct", "ef01"),
                 ("manufacturer", "\n"),
                 ("product", "Keyboard\n"),
+                ("busnum", "3\n"),
+                ("devpath", "2\n"),
+            ],
+        );
+        // a double-digit bus sorts as a number, after bus 3
+        entry(
+            &base,
+            "10-1",
+            &[
+                ("idVendor", "cccc"),
+                ("idProduct", "dddd"),
+                ("busnum", "10\n"),
+                ("devpath", "1\n"),
             ],
         );
         // nothing but ids: unknown device, sorts first (bus 0)
@@ -146,19 +159,21 @@ mod tests {
         let ids: Vec<String> = found.iter().map(UsbDevice::id).collect();
         assert_eq!(
             ids,
-            ["aaaa:bbbb", "5678:ef01", "1234:abcd"],
-            "sorted by bus number, unknown bus first"
+            ["aaaa:bbbb", "1234:abcd", "5678:ef01", "cccc:dddd"],
+            "sorted by bus number (numerically), unknown bus first"
         );
         assert_eq!(found[0].name, "unknown device");
         assert_eq!(found[0].display(), "aaaa:bbbb  unknown device");
-        assert_eq!(found[1].name, "Keyboard");
-        assert_eq!(found[1].bus, "");
-        assert_eq!(found[1].display(), "5678:ef01  Keyboard");
-        assert_eq!(found[2].name, "Acme Webcam");
-        assert_eq!(found[2].display(), "1234:abcd  Acme Webcam  [480M]");
-        assert_eq!(found[2].bus, "2");
-        assert_eq!(found[2].port, "1");
-        assert_eq!(found[2].speed, "480");
+        assert_eq!(found[0].bus, "");
+        assert_eq!(found[1].name, "Acme Webcam");
+        assert_eq!(found[1].display(), "1234:abcd  Acme Webcam  [480M]");
+        assert_eq!(found[1].bus, "2");
+        assert_eq!(found[1].port, "1");
+        assert_eq!(found[1].speed, "480");
+        assert_eq!(found[2].name, "Keyboard");
+        assert_eq!(found[2].display(), "5678:ef01  Keyboard");
+        assert_eq!(found[2].bus, "3");
+        assert_eq!(found[2].port, "2");
 
         fs::remove_dir_all(&base).unwrap();
     }

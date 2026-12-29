@@ -27,6 +27,20 @@ You must navigate to the `install-scripts` directory then run `./uninstall-linux
 The installation paths are based on where you are in the project.
 This project relies on QEMU, but you will need to uninstall it yourself.
 
+## Prerequisites
+
+This project compiles a bundled C dependency (SQLite) at build time,
+so a C toolchain must be installed before running `cargo build`.
+
+| OS | Command |
+|---|---|
+| **Arch / EndeavourOS / Manjaro** | `sudo pacman -S base-devel` |
+| **Debian / Ubuntu** | `sudo apt install build-essential` |
+| **Fedora / RHEL** | `sudo dnf groupinstall "Development Tools"` |
+| **macOS** | `xcode-select --install` |
+| **Windows** | Install [MSVC Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (select "Desktop development with C++") |
+
+
 ## Build and run
 
 ```

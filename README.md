@@ -1,4 +1,4 @@
-<img src="silicon-box.gif" alt="silicon-box demo" height="48">
+<img src="assets/silicon-box.gif" alt="silicon-box demo" height="48">
 
 # silicon-box
 
@@ -6,12 +6,19 @@ A small [ratatui](https://ratatui.rs) TUI that builds and manages QEMU VMs
 for running AI coding agents.
 
 ## Why does this project exist?
+
 I was looking into using sbx docker to seal off opencode AI agents from running shell commands that read my files outside the bounds of the project. I saw you needed an account at the time I started this project. This project was created in response to that information. I hope you all enjoy and can use the project for yourselves.
 
 ## Why choose Arch btw?
+
 It was as minimal as I needed it. This project doesn't need all the gadgets and whistles of Ubuntu or Omarchy.
 Since it is making a VM that will take up space on the computer, every kb counts.
 Bonus, you get to say "I run arch btw"
+
+# Install
+
+You must navigate to the `install-scripts` directory then run `./install-linux.sh`
+The installation paths are based on where you are in the project.
 
 ## Build and run
 
@@ -43,12 +50,14 @@ Windows.
 ## Requirements
 
 Building:
-- Rust toolchain (`cargo`, `rustc`) 
-- C toolchain (`cc`) 
+
+- Rust toolchain (`cargo`, `rustc`)
+- C toolchain (`cc`)
 - SQLite is bundled and compiled
 - QEMU version = 11.1.3 (other versions may work, but this has been tested on this version)
 
 Running / creating VMs:
+
 - QEMU: `qemu-system-x86_64` and `qemu-img`
 - `bsdtar` (libarchive), `curl`, `bash`, coreutils
 - KVM (`/dev/kvm`) with virtualization enabled for usable speed

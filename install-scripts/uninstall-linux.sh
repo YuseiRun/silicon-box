@@ -4,8 +4,8 @@ set -euo pipefail
 APP_NAME="silicon-box"
 ICON_NAME="silicon-box.png"
 ICON_SIZE="96x96"
-
-read -rp "Uninstall for [1] current user or [2] whole system? " choice
+printf "Uninstall for:\n[1] current user\n[2] whole system?\n"
+read -r choice
 case "$choice" in
 1)
   BASE="$HOME/.local"
@@ -33,5 +33,7 @@ $SUDO rmdir --ignore-fail-on-non-empty \
   "$BASE/share/icons" \
   "$BASE/share/applications" \
   "$BASE/bin" 2>/dev/null || true
+
+echo "IMPORTANT!!: You must uninstall QEMU yourself"
 
 echo "Uninstalled $APP_NAME from $BASE"

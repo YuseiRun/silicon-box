@@ -19,6 +19,13 @@ Bonus, you get to say "I run arch btw"
 
 You must navigate to the `install-scripts` directory then run `./install-linux.sh`
 The installation paths are based on where you are in the project.
+This project relies on QEMU, if it is not on your machine it will be installed.
+
+# Uninstall
+
+You must navigate to the `install-scripts` directory then run `./uninstall-linux.sh`
+The installation paths are based on where you are in the project.
+This project relies on QEMU, but you will need to uninstall it yourself.
 
 ## Build and run
 

@@ -34,4 +34,6 @@ $SUDO rmdir --ignore-fail-on-non-empty \
   "$BASE/share/applications" \
   "$BASE/bin" 2>/dev/null || true
 
+echo "IMPORTANT!!: You must uninstall QEMU yourself"
+
 echo "Uninstalled $APP_NAME from $BASE"

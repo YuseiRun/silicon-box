@@ -147,6 +147,10 @@ pub struct App {
     pub git_import_config: bool,
     /// the "import your config?" question is showing
     pub git_config_prompt: bool,
+    /// install openssh for pulling/pushing over SSH
+    pub git_ssh: bool,
+    /// the "install openssh?" question is showing
+    pub git_ssh_prompt: bool,
     /// the host's global git config, ready to be written into the VM
     pub git_config: Option<String>,
     /// the config could not be read: warn instead of failing
@@ -342,6 +346,8 @@ impl App {
             git: false,
             git_import_config: false,
             git_config_prompt: false,
+            git_ssh: false,
+            git_ssh_prompt: false,
             git_config: None,
             git_config_warning: None,
             gui: false,
@@ -989,12 +995,16 @@ mod tests {
         app.handle_key(key(KeyCode::Esc));
         assert_eq!(app.step, Step::Account);
 
-        // config: no still continues to the GUI question
+        // config: no still asks about openssh, then continues
         app.step = Step::GitAsk;
         app.git_config_prompt = true;
         app.handle_key(key(KeyCode::Char('n')));
+        assert!(app.git_ssh_prompt);
+        assert_eq!(app.step, Step::GitAsk);
+        app.handle_key(key(KeyCode::Char('n')));
         assert_eq!(app.step, Step::GuiAsk);
         assert!(!app.git_import_config);
+        assert!(!app.git_ssh);
         drop(app);
         std::fs::remove_file(&path).unwrap();
     }
@@ -1016,8 +1026,11 @@ mod tests {
         app.step = Step::GitAsk;
         app.handle_key(key(KeyCode::Char('y')));
         app.handle_key(key(KeyCode::Char('y')));
+        assert!(app.git_ssh_prompt);
+        app.handle_key(key(KeyCode::Char('y')));
         assert_eq!(app.step, Step::GuiAsk);
         assert!(app.git_import_config);
+        assert!(app.git_ssh);
         assert_eq!(app.git_config.as_deref(), Some("[user]\n\tname = Test\n"));
         assert_eq!(app.git_config_warning, None);
 
@@ -1026,9 +1039,13 @@ mod tests {
         unsafe { std::env::set_var("GIT_CONFIG_GLOBAL", dir.join("missing")) };
         app.step = Step::GitAsk;
         app.git_config_prompt = true;
+        app.git_ssh_prompt = false;
         app.handle_key(key(KeyCode::Char('y')));
+        assert!(app.git_ssh_prompt);
+        app.handle_key(key(KeyCode::Char('n')));
         assert_eq!(app.step, Step::GuiAsk);
         assert!(!app.git_import_config);
+        assert!(!app.git_ssh);
         assert_eq!(app.git_config, None);
         assert!(
             app.git_config_warning

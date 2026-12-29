@@ -162,8 +162,9 @@ you to ask AI to do it at that path.
    (passwords are masked; the eye toggle reveals them - click it or press
    Space in normal mode)
 7. **Git** - whether to use git in the VM; if yes, whether to import your
-   global git config (`~/.gitconfig`) into the VM. A config that cannot be
-   read is only a warning, not a failure: use **Inject** to add it later
+   global git config (`~/.gitconfig`) into the VM, then whether to install
+   `openssh` for pulling and pushing over SSH. A config that cannot be read
+   is only a warning, not a failure: use **Inject** to add it later
 8. **GUI application?** - if yes, `weston` + `mesa` are installed;
    Weston Headless (`weston --backend=headless-backend.so`) is the
    recommended way to test GUI apps headlessly and take screenshots

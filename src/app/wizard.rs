@@ -117,6 +117,7 @@ impl App {
             iso_dir: self.iso_dir.clone(),
             git: self.git,
             git_config: self.git_config.clone(),
+            git_ssh: self.git_ssh,
             clean_cache: self.clean_cache,
         };
         let selected = self.selected_usbs();
@@ -634,6 +635,18 @@ impl App {
     pub(super) fn key_git_ask(&mut self, key: KeyEvent) {
         let code = key.code;
         match code {
+            KeyCode::Char('y') | KeyCode::Char('Y') if self.git_ssh_prompt => {
+                self.git_ssh = true;
+                self.git_ssh_prompt = false;
+                self.error = None;
+                self.step = Step::GuiAsk;
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') if self.git_ssh_prompt => {
+                self.git_ssh = false;
+                self.git_ssh_prompt = false;
+                self.error = None;
+                self.step = Step::GuiAsk;
+            }
             KeyCode::Char('y') | KeyCode::Char('Y') if self.git_config_prompt => {
                 self.git_import_config = true;
                 self.git_config = None;
@@ -648,32 +661,42 @@ impl App {
                             Some("Git config wasn't sent - use Inject to add it.".into());
                     }
                 }
+                self.git_config_prompt = false;
+                self.git_ssh_prompt = true;
                 self.error = None;
-                self.step = Step::GuiAsk;
             }
             KeyCode::Char('n') | KeyCode::Char('N') if self.git_config_prompt => {
                 self.git_import_config = false;
                 self.git_config = None;
                 self.git_config_warning = None;
+                self.git_config_prompt = false;
+                self.git_ssh_prompt = true;
                 self.error = None;
-                self.step = Step::GuiAsk;
             }
             KeyCode::Char('y') | KeyCode::Char('Y') => {
                 self.git = true;
                 self.git_config_prompt = true;
+                self.git_ssh = false;
+                self.git_ssh_prompt = false;
                 self.error = None;
             }
             KeyCode::Char('n') | KeyCode::Char('N') => {
                 self.git = false;
                 self.git_import_config = false;
                 self.git_config_prompt = false;
+                self.git_ssh = false;
+                self.git_ssh_prompt = false;
                 self.git_config = None;
                 self.git_config_warning = None;
                 self.error = None;
                 self.step = Step::GuiAsk;
             }
             KeyCode::Esc | KeyCode::Char('h') => {
-                if self.git_config_prompt {
+                if self.git_ssh_prompt {
+                    self.git_ssh_prompt = false;
+                    self.git_ssh = false;
+                    self.git_config_prompt = true;
+                } else if self.git_config_prompt {
                     self.git_config_prompt = false;
                 } else {
                     self.step = Step::Account;
@@ -847,6 +870,7 @@ impl App {
                 } else {
                     typed
                 };
+                let name = generate::with_script_extension(&name);
                 if name.contains('/') {
                     self.error = Some("File name cannot contain /.".into());
                 } else {
@@ -1440,32 +1464,56 @@ mod tests {
         press(app, KeyCode::Char('y'));
         assert!(app.git);
         assert!(app.git_config_prompt);
-        // Esc drops the config prompt first
+        // Esc drops the config prompt first, then the initial question
         press(app, KeyCode::Esc);
         assert!(!app.git_config_prompt);
         assert_eq!(app.step, Step::GitAsk);
         press(app, KeyCode::Esc);
         assert_eq!(app.step, Step::Account);
 
-        // answering the config question
+        // Esc from the openssh prompt goes back to the config prompt
+        app.step = Step::GitAsk;
+        app.git_config_prompt = false;
+        app.git_ssh_prompt = true;
+        app.git_ssh = true;
+        press(app, KeyCode::Esc);
+        assert!(!app.git_ssh_prompt);
+        assert!(!app.git_ssh);
+        assert!(app.git_config_prompt);
+
+        // no to the config question still asks about openssh
         app.step = Step::GitAsk;
         app.git_config_prompt = true;
         app.git_config = Some("cfg".into());
         press(app, KeyCode::Char('n'));
-        assert_eq!(app.step, Step::GuiAsk);
+        assert!(app.git_ssh_prompt);
+        assert_eq!(app.step, Step::GitAsk);
         assert!(app.git_config.is_none());
+        press(app, KeyCode::Char('n'));
+        assert!(!app.git_ssh);
+        assert_eq!(app.step, Step::GuiAsk);
 
+        // yes to the config question then yes to openssh
         app.step = Step::GitAsk;
         app.git_config_prompt = true;
+        app.git_ssh_prompt = false;
         press(app, KeyCode::Char('y'));
-        assert_eq!(app.step, Step::GuiAsk);
+        assert!(app.git_ssh_prompt);
+        assert!(!app.git_config_prompt);
         // the host either has a config or the warning is set
         assert!(app.git_config.is_some() || app.git_config_warning.is_some());
+        press(app, KeyCode::Char('y'));
+        assert!(app.git_ssh);
+        assert!(!app.git_ssh_prompt);
+        assert_eq!(app.step, Step::GuiAsk);
 
         app.step = Step::GitAsk;
         app.git_config_prompt = false;
+        app.git_ssh_prompt = false;
+        app.git_ssh = true;
         press(app, KeyCode::Char('n'));
         assert!(!app.git);
+        assert!(!app.git_ssh);
         assert_eq!(app.step, Step::GuiAsk);
     }
 
@@ -1626,6 +1674,25 @@ mod tests {
         ctrl(app, 'u');
         press(app, KeyCode::Esc);
         assert_eq!(app.step, Step::FileName);
+    }
+
+    #[test]
+    fn file_name_gets_sh_extension() {
+        let mut temp = wizard_app("wizard-extension");
+        let app = &mut temp.app;
+        app.step = Step::FileName;
+        app.script_name = "demo".into();
+        app.nickname_input.clear();
+
+        press(app, KeyCode::Enter);
+        assert_eq!(app.script_name, "demo.sh");
+        assert_eq!(app.nickname_input, "demo");
+        assert_eq!(app.step, Step::Nickname);
+
+        app.step = Step::FileName;
+        app.script_name = "kept.sh".into();
+        press(app, KeyCode::Enter);
+        assert_eq!(app.script_name, "kept.sh");
     }
 
     #[test]

@@ -106,6 +106,8 @@ impl App {
                         self.git = false;
                         self.git_import_config = false;
                         self.git_config_prompt = false;
+                        self.git_ssh = false;
+                        self.git_ssh_prompt = false;
                         self.git_config = None;
                         self.git_config_warning = None;
                         self.step = Step::GitAsk;
@@ -288,11 +290,15 @@ mod tests {
         app.root_password = TextInput::new("pw");
         app.git = true;
         app.git_config_prompt = true;
+        app.git_ssh = true;
+        app.git_ssh_prompt = true;
         app.account_field = 3;
         press(app, KeyCode::Enter);
         assert_eq!(app.step, Step::GitAsk);
         assert!(!app.git);
         assert!(!app.git_config_prompt);
+        assert!(!app.git_ssh);
+        assert!(!app.git_ssh_prompt);
         assert!(app.error.is_none());
 
         // Esc goes back to the USB question

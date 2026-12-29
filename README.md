@@ -27,6 +27,20 @@ You must navigate to the `install-scripts` directory then run `./uninstall-linux
 The installation paths are based on where you are in the project.
 This project relies on QEMU, but you will need to uninstall it yourself.
 
+## Prerequisites
+
+This project compiles a bundled C dependency (SQLite) at build time,
+so a C toolchain must be installed before running `cargo build`.
+
+| OS | Command |
+|---|---|
+| **Arch / EndeavourOS / Manjaro** | `sudo pacman -S base-devel` |
+| **Debian / Ubuntu** | `sudo apt install build-essential` |
+| **Fedora / RHEL** | `sudo dnf groupinstall "Development Tools"` |
+| **macOS** | `xcode-select --install` |
+| **Windows** | Install [MSVC Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (select "Desktop development with C++") |
+
+
 ## Build and run
 
 ```
@@ -162,8 +176,9 @@ you to ask AI to do it at that path.
    (passwords are masked; the eye toggle reveals them - click it or press
    Space in normal mode)
 7. **Git** - whether to use git in the VM; if yes, whether to import your
-   global git config (`~/.gitconfig`) into the VM. A config that cannot be
-   read is only a warning, not a failure: use **Inject** to add it later
+   global git config (`~/.gitconfig`) into the VM, then whether to install
+   `openssh` for pulling and pushing over SSH. A config that cannot be read
+   is only a warning, not a failure: use **Inject** to add it later
 8. **GUI application?** - if yes, `weston` + `mesa` are installed;
    Weston Headless (`weston --backend=headless-backend.so`) is the
    recommended way to test GUI apps headlessly and take screenshots

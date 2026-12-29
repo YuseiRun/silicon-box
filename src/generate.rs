@@ -6,7 +6,7 @@ use std::{
 
 use crate::{
     app::{DEFAULT_EXTRACT_COMMAND, Editor, NetMode},
-    packages::PackageCheck,
+    packages::{PackageCheck, Source},
     usb::UsbDevice,
 };
 
@@ -106,6 +106,8 @@ pub struct Options {
     pub git: bool,
     /// the host's global git config, copied into the VM user's home
     pub git_config: Option<String>,
+    /// openssh was requested for pulling/pushing over SSH
+    pub git_ssh: bool,
     /// clean the unused yay/pacman cache at the end of the install
     pub clean_cache: bool,
 }
@@ -166,6 +168,12 @@ sudo -u {user} -H /home/{user}/.opencode/bin/opencode --version
         if tool.name != "opencode" {
             packages_to_install.push(tool.clone());
         }
+    }
+    if options.git_ssh && !packages_to_install.iter().any(|p| p.name == "openssh") {
+        packages_to_install.push(PackageCheck {
+            name: "openssh".into(),
+            source: Source::Official,
+        });
     }
 
     let target = TARGET_TEMPLATE
@@ -412,6 +420,15 @@ pub struct RunConfig {
 /// Default launch script name: run-{SIZE}GB-{A|I|L|N}.sh
 pub fn default_script_name(size_gib: u64, net: NetMode) -> String {
     format!("run-{size_gib}GB-{}.sh", net.letter())
+}
+
+/// Ensure a launch script name ends in `.sh`.
+pub fn with_script_extension(name: &str) -> String {
+    if name.ends_with(".sh") {
+        name.to_string()
+    } else {
+        format!("{name}.sh")
+    }
 }
 
 /// Append -1, -2, ... until the name is free in `dir`.
@@ -1121,6 +1138,7 @@ mod tests {
             iso_dir: default_iso_dir(),
             git: false,
             git_config: None,
+            git_ssh: false,
             clean_cache: false,
         }
     }
@@ -1536,6 +1554,10 @@ mod tests {
         assert_eq!(default_script_name(8, NetMode::LanOnly), "run-8GB-L.sh");
         assert_eq!(default_script_name(8, NetMode::None), "run-8GB-N.sh");
 
+        assert_eq!(with_script_extension("demo"), "demo.sh");
+        assert_eq!(with_script_extension("demo.sh"), "demo.sh");
+        assert_eq!(with_script_extension("demo.SH"), "demo.SH.sh");
+
         let dir = out_dir("names");
         assert_eq!(unique_script_name(&dir, "run-10GB-I.sh"), "run-10GB-I.sh");
         fs::write(dir.join("run-10GB-I.sh"), "").unwrap();
@@ -1845,6 +1867,39 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn openssh_is_installed_only_when_requested() {
+        let dir = out_dir("git-ssh");
+        let mut opts = options(NetMode::InternetOnly);
+        opts.git_ssh = true;
+        generate(&opts, &[], &dir).unwrap();
+        let install = fs::read_to_string(dir.join("install-vm.sh")).unwrap();
+        assert!(install.contains("pacman -S --noconfirm --needed 'openssh'"));
+
+        // already in the extra packages: no duplicate
+        let dir = out_dir("git-ssh-dup");
+        let mut opts = options(NetMode::InternetOnly);
+        opts.git_ssh = true;
+        opts.packages = vec![PackageCheck {
+            name: "openssh".into(),
+            source: Source::Official,
+        }];
+        generate(&opts, &[], &dir).unwrap();
+        let install = fs::read_to_string(dir.join("install-vm.sh")).unwrap();
+        assert_eq!(
+            install
+                .matches("pacman -S --noconfirm --needed 'openssh'")
+                .count(),
+            1
+        );
+
+        let dir = out_dir("no-git-ssh");
+        let opts = options(NetMode::InternetOnly);
+        generate(&opts, &[], &dir).unwrap();
+        let install = fs::read_to_string(dir.join("install-vm.sh")).unwrap();
+        assert!(!install.contains("'openssh'"));
     }
 
     #[test]

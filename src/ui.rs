@@ -2076,6 +2076,17 @@ fn draw_git_ask(frame: &mut Frame, app: &App, area: Rect) {
         ));
         lines.push(Line::from(""));
     }
+    if app.git_ssh_prompt {
+        lines.push(Line::from(vec![
+            Span::raw("  git: "),
+            Span::styled("yes", accent().add_modifier(Modifier::BOLD)),
+        ]));
+        lines.push(Line::from(""));
+        lines.push(Line::from(
+            "Install openssh for pulling and pushing via SSH?",
+        ));
+        lines.push(Line::from(""));
+    }
     lines.push(Line::from(vec![
         Span::raw("  "),
         Span::styled("[y]", accent().add_modifier(Modifier::BOLD)),
@@ -2537,12 +2548,18 @@ fn draw_confirm(frame: &mut Frame, app: &App, area: Rect) {
     ));
     let git = if !app.git {
         "no".to_string()
-    } else if app.git_import_config && app.git_config.is_some() {
-        "yes (global config imported)".to_string()
-    } else if app.git_config_warning.is_some() {
-        "yes (config not sent - use Inject)".to_string()
     } else {
-        "yes".to_string()
+        let mut text = if app.git_import_config && app.git_config.is_some() {
+            "yes (global config imported)".to_string()
+        } else if app.git_config_warning.is_some() {
+            "yes (config not sent - use Inject)".to_string()
+        } else {
+            "yes".to_string()
+        };
+        if app.git_ssh {
+            text.push_str(", openssh");
+        }
+        text
     };
     lines.push(recap_line("Git", &git));
     let cache = if !app.clean_cache {
@@ -3151,6 +3168,11 @@ mod tests {
         app.git_config_prompt = true;
         let text = render(&mut app);
         assert!(text.contains("Import your global git config"));
+
+        app.git_config_prompt = false;
+        app.git_ssh_prompt = true;
+        let text = render(&mut app);
+        assert!(text.contains("openssh for pulling"));
     }
 
     #[test]
@@ -3175,6 +3197,10 @@ mod tests {
         let text = render(&mut app);
         assert!(text.contains("global config imported"));
         assert!(text.contains("Cache cleanup"));
+
+        app.git_ssh = true;
+        let text = render(&mut app);
+        assert!(text.contains("global config imported), openssh"));
 
         app.git_config = None;
         app.git_config_warning = Some("Git config wasn't sent - use Inject to add it.".into());

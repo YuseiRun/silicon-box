@@ -522,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "silicon-box"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ratatui",
  "rusqlite",

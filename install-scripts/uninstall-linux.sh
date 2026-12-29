@@ -23,7 +23,7 @@ esac
 $SUDO rm -f \
   "$BASE/bin/$APP_NAME" \
   "$BASE/share/applications/$APP_NAME.desktop" \
-  "$BASE/icons/hicolor/${ICON_SIZE}/apps/$ICON_NAME"
+  "$BASE/share/icons/hicolor/${ICON_SIZE}/apps/$ICON_NAME"
 
 # Clean up empty dirs (optional)
 $SUDO rmdir --ignore-fail-on-non-empty \

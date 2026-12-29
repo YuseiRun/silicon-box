@@ -4,8 +4,8 @@ set -euo pipefail
 APP_NAME="silicon-box"
 ICON_NAME="silicon-box.png"
 ICON_SIZE="96x96"
-
-read -rp "Uninstall for [1] current user or [2] whole system? " choice
+printf "Uninstall for:\n[1] current user\n[2] whole system?\n"
+read -r choice
 case "$choice" in
 1)
   BASE="$HOME/.local"

@@ -6,8 +6,8 @@ BINARY_SRC="$PWD/../dist/silicon-box-linux-x86_64"
 ICON_NAME="silicon-box.png"
 ICON_SRC="$PWD/../assets/$ICON_NAME"
 ICON_SIZE="96x96"
-
-read -rp "Install for \n[1] current user\n[2] whole system? " choice
+printf "Install for:\n[1] current user\n[2] whole system?\n"
+read -r choice
 case "$choice" in
 1)
   BASE="$HOME/.local"

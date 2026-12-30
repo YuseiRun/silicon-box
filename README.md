@@ -81,6 +81,7 @@ Running / creating VMs:
 
 - QEMU: `qemu-system-x86_64` and `qemu-img`
 - `bsdtar` (libarchive), `curl`, `bash`, coreutils
+- OpenSSH (`ssh-keygen`) on the host to create keys for the managed key library
 - KVM (`/dev/kvm`) with virtualization enabled for usable speed
 - The Arch ISO (downloaded once into `~/.local/share/silicon-box/`) and roughly 15 GB free disk
 - Linux for USB device discovery (reads sysfs); the TUI itself builds on macOS and Windows too
@@ -121,10 +122,14 @@ No Python is required.
 ### Set defaults / Profiles
 
 Defaults come in profiles: **Generic Default** (the plain defaults:
-disk, RAM, tool, user, password, packages, **VM folder**, extract command
-and **ISO folder** - changing a folder moves the Arch ISO along) plus any
-saved profiles. Inside a profile you edit the same nine values; `Reset
-all to app defaults` only resets that profile.
+disk, RAM, tool, user, password, packages, **VM folder**, extract command,
+**ISO folder**, extract destination and **SSH key** - changing a folder
+moves the Arch ISO along) plus any saved profiles. Inside a profile you
+edit the same values; `Reset all to app defaults` only resets that profile.
+The SSH key default can be unset, `none`, a new key created inside the VM,
+or an imported key from `~/.ssh` / the silicon-box key library; if a saved
+key path has disappeared the screen warns you and starts at the full key
+list.
 
 - `n` creates a profile: type a name and `Tab` through what it starts
   from (Generic Default, an existing profile or Empty).
@@ -150,6 +155,16 @@ to pre-fill from.
 - **Edit connectivity** - All / Internet only / Intranet only / None,
   applied to the launch script and the guest firewall offline.
 - **Edit memory** - change the RAM.
+- **Edit nickname** - rename the VM in the lists.
+- **Connect a launch script** - use an existing boot script.
+- **Edit extract command** - change how files are copied out.
+- **Edit SSH key** - always available: create a new key inside the VM or
+  import a host key from `~/.ssh` (or one created with `n` into the
+  silicon-box key library). The key is written offline through the Arch ISO
+  appliance, with `~/.ssh` mode 700, private key 600, public key 644 and
+  correct ownership; non-standard key names also get an `IdentityFile` line
+  in `~/.ssh/config`. Imported private keys are embedded in the generated
+  script, so that script is written with mode 700.
 
 ### Extract
 
@@ -179,18 +194,25 @@ you to ask AI to do it at that path.
    global git config (`~/.gitconfig`) into the VM, then whether to install
    `openssh` for pulling and pushing over SSH. A config that cannot be read
    is only a warning, not a failure: use **Inject** to add it later
-8. **GUI application?** - if yes, `weston` + `mesa` are installed;
+8. **SSH key** - offered only when you answered yes to `openssh`: choose
+   none, create a new ed25519 key inside the VM, import a key from
+   `~/.ssh`, or press `n` to create a library key with the host's
+   `ssh-keygen`. Back returns to the openssh question
+9. **GUI application?** - if yes, `weston` + `mesa` are installed;
    Weston Headless (`weston --backend=headless-backend.so`) is the
    recommended way to test GUI apps headlessly and take screenshots
-9. **Extra packages** - comma separated; they are resolved inside the VM
-   (pacman first, then the AUR) and a broken one is skipped
-10. **Cache cleanup** - remove the unused yay/pacman cache inside the VM
+10. **Editor** - vi, vim, neovim or none
+11. **AI coding tool** - pick the coding agent (or add a package)
+12. **Extra packages** - comma separated; they are resolved inside the VM
+    (pacman first, then the AUR) and a broken one is skipped
+13. **Cache cleanup** - remove the unused yay/pacman cache inside the VM
     to free space (recommended yes); `d` always cleans and stops asking,
     and Settings can turn the question back on
-11. **Launch script name** - defaults to `run-{SIZE}GB-{A|I|L|N}.sh`
+14. **Launch script name** - defaults to `run-{SIZE}GB-{A|I|L|N}.sh`
     (A=All, I=Internet only, L=LAN only, N=None); existing files get a
     `-1`, `-2`, ... suffix
-12. **Confirm** - then the TUI runs the install and streams the progress
+15. **Nickname** - optional friendly name for the VM list
+16. **Confirm** - then the TUI runs the install and streams the progress
 
 Navigation is vim-flavoured: `j`/`k` move, `h`/Esc go back, `g`/`G` jump.
 On the account screen `Esc` switches between INSERT and NORMAL mode,

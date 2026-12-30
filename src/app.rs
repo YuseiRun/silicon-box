@@ -25,6 +25,7 @@ mod iso;
 mod menus;
 mod paths;
 mod profile;
+mod ssh;
 mod state;
 #[cfg(test)]
 pub(crate) mod testing;
@@ -155,6 +156,19 @@ pub struct App {
     pub git_config: Option<String>,
     /// the config could not be read: warn instead of failing
     pub git_config_warning: Option<String>,
+    /// selected SSH key for the current wizard/edit/default flow
+    pub ssh_key: SshKeyChoice,
+    /// where the shared SSH key screen returns to
+    pub ssh_key_origin: SshKeyOrigin,
+    /// keys offered on the shared SSH key screen
+    pub ssh_key_entries: Vec<host::SshKeyEntry>,
+    pub ssh_key_index: usize,
+    /// warning when a saved default key is no longer available
+    pub ssh_key_warning: Option<String>,
+    /// override for the host home used when discovering SSH keys (tests)
+    pub ssh_home: Option<PathBuf>,
+    /// override for the silicon-box SSH key library (tests)
+    pub ssh_library: Option<PathBuf>,
     /// installing GUI tooling (weston + mesa)
     pub gui: bool,
     pub account_field: usize,
@@ -350,6 +364,13 @@ impl App {
             git_ssh_prompt: false,
             git_config: None,
             git_config_warning: None,
+            ssh_key: SshKeyChoice::None,
+            ssh_key_origin: SshKeyOrigin::Wizard,
+            ssh_key_entries: Vec::new(),
+            ssh_key_index: 0,
+            ssh_key_warning: None,
+            ssh_home: None,
+            ssh_library: None,
             gui: false,
             account_field: 0,
             packages_input,
@@ -479,6 +500,7 @@ impl App {
             Step::UsbSelect => self.key_usb_select(key),
             Step::Account => self.handle_account_key(key),
             Step::GitAsk => self.key_git_ask(key),
+            Step::SshKey => self.key_ssh_key(key),
             Step::GuiAsk => self.key_gui_ask(key),
             Step::EditorAsk => self.key_editor_ask(key),
             Step::ToolSelect => self.key_tool_select(key),
@@ -1028,6 +1050,8 @@ mod tests {
         app.handle_key(key(KeyCode::Char('y')));
         assert!(app.git_ssh_prompt);
         app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(app.step, Step::SshKey);
+        app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.step, Step::GuiAsk);
         assert!(app.git_import_config);
         assert!(app.git_ssh);

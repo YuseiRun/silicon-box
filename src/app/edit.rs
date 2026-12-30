@@ -293,6 +293,27 @@ impl App {
         }
     }
 
+    pub(super) fn apply_ssh_edit(&mut self) {
+        let setup = match self.ssh_key_setup() {
+            Ok(setup) => setup,
+            Err(err) => {
+                self.error = Some(err);
+                return;
+            }
+        };
+        let out = self.work_dir();
+        match generate::generate_edit_ssh(&self.vm_disk_name(), &setup, &self.iso_dir, &out) {
+            Ok(file) => {
+                self.generated = Some(vec![file]);
+                self.error = None;
+                self.notice = None;
+                self.install = Some(InstallState::start(&out, Job::EditSsh));
+                self.step = Step::Installing;
+            }
+            Err(err) => self.error = Some(format!("failed to write script: {err}")),
+        }
+    }
+
     pub(super) fn apply_net_edit(&mut self) {
         let out = self.work_dir();
         let net = self.net_mode();
@@ -503,10 +524,10 @@ impl App {
         let code = key.code;
         match code {
             KeyCode::Up | KeyCode::Char('k') => {
-                self.edit_index = (self.edit_index + 7) % 8;
+                self.edit_index = (self.edit_index + 8) % 9;
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                self.edit_index = (self.edit_index + 1) % 8;
+                self.edit_index = (self.edit_index + 1) % 9;
             }
             KeyCode::Enter | KeyCode::Char('l') => match self.edit_index {
                 0 => {
@@ -559,6 +580,7 @@ impl App {
                     self.extract_command_input = self.extract_command.clone();
                     self.step = Step::ExtractCommand;
                 }
+                7 => self.open_edit_ssh_key(),
                 _ => self.step = Step::Start,
             },
             KeyCode::Esc | KeyCode::Char('h') => self.step = Step::Start,
@@ -1006,6 +1028,24 @@ mod tests {
         assert!(app.work_dir().join("edit-net-vm.sh").is_file());
         assert_eq!(app.step, Step::Installing);
         assert!(app.install.is_some());
+        // let the spawned appliance script fail on the fake ISO before the
+        // temp folder disappears
+        for _ in 0..200 {
+            app.poll_install();
+            if app
+                .install
+                .as_ref()
+                .is_some_and(|state| state.result.is_some())
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            app.install
+                .as_ref()
+                .is_some_and(|state| state.result.is_some())
+        );
 
         // a file as work dir fails before starting anything
         let mut temp = temp_app("edit-net-fail");
@@ -1019,6 +1059,86 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .contains("failed to update run script")
+        );
+    }
+
+    #[test]
+    fn ssh_edit_writes_key_script_and_starts_the_job() {
+        let mut temp = temp_app("edit-ssh");
+        let app = &mut temp.app;
+        let home = temp.dir.join("home");
+        let keydir = home.join(".ssh");
+        std::fs::create_dir_all(&keydir).unwrap();
+        let key = keydir.join("id_ed25519");
+        std::fs::write(
+            &key,
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        std::fs::write(
+            keydir.join("id_ed25519.pub"),
+            "ssh-ed25519 AAAA me@laptop\n",
+        )
+        .unwrap();
+        app.ssh_home = Some(home);
+        app.ssh_library = Some(temp.dir.join("library"));
+        // a fake ISO keeps the spawned appliance script from downloading one
+        std::fs::write(app.iso_dir.join(generate::ISO_NAME), "iso").unwrap();
+
+        app.step = Step::EditMenu;
+        app.edit_index = 7;
+        press(app, KeyCode::Enter);
+        assert_eq!(app.step, Step::SshKey);
+        assert_eq!(app.ssh_key_entries.len(), 1);
+        // None, Create, then the host key
+        press(app, KeyCode::Down);
+        press(app, KeyCode::Down);
+        press(app, KeyCode::Enter);
+        assert_eq!(app.step, Step::Installing);
+        let script = app.work_dir().join("edit-ssh-vm.sh");
+        assert!(script.is_file());
+        let text = std::fs::read_to_string(&script).unwrap();
+        assert!(text.contains("BEGIN OPENSSH PRIVATE KEY"));
+        assert!(text.contains("### [guest] ssh key"));
+        assert!(app.install.as_ref().unwrap().job == Job::EditSsh);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&script).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        // let the spawned appliance script fail on the fake ISO before the
+        // temp folder disappears
+        for _ in 0..200 {
+            app.poll_install();
+            if app
+                .install
+                .as_ref()
+                .is_some_and(|state| state.result.is_some())
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            app.install
+                .as_ref()
+                .is_some_and(|state| state.result.is_some())
+        );
+
+        // a file as work dir fails before starting anything
+        let mut temp = temp_app("edit-ssh-fail");
+        let app = &mut temp.app;
+        app.ssh_key = SshKeyChoice::Create;
+        let file = temp.dir.join("blocker");
+        std::fs::write(&file, "x").unwrap();
+        app.work_dir = Some(file);
+        app.apply_ssh_edit();
+        assert!(
+            app.error
+                .as_ref()
+                .unwrap()
+                .contains("failed to write script")
         );
     }
 
@@ -1204,7 +1324,7 @@ mod tests {
         app.step = Step::EditMenu;
         app.edit_index = 0;
         press(app, KeyCode::Up);
-        assert_eq!(app.edit_index, 7);
+        assert_eq!(app.edit_index, 8);
         press(app, KeyCode::Down);
         assert_eq!(app.edit_index, 0);
 
@@ -1251,9 +1371,15 @@ mod tests {
         press(app, KeyCode::Enter);
         assert_eq!(app.step, Step::ExtractCommand);
 
-        // back
+        // SSH key
         app.step = Step::EditMenu;
         app.edit_index = 7;
+        press(app, KeyCode::Enter);
+        assert_eq!(app.step, Step::SshKey);
+
+        // back
+        app.step = Step::EditMenu;
+        app.edit_index = 8;
         press(app, KeyCode::Enter);
         assert_eq!(app.step, Step::Start);
 

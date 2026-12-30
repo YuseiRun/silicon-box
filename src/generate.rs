@@ -29,6 +29,8 @@ const EXPAND_TEMPLATE: &str = include_str!("../templates/expand-vm.sh");
 const EXPAND_GUEST_TEMPLATE: &str = include_str!("../templates/expand-guest.sh");
 const EDIT_NET_TEMPLATE: &str = include_str!("../templates/edit-net-vm.sh");
 const EDIT_NET_GUEST_TEMPLATE: &str = include_str!("../templates/edit-net-guest.sh");
+const EDIT_SSH_TEMPLATE: &str = include_str!("../templates/edit-ssh-vm.sh");
+const EDIT_SSH_GUEST_TEMPLATE: &str = include_str!("../templates/edit-ssh-guest.sh");
 const EXTRACT_TEMPLATE: &str = include_str!("../templates/extract-vm.sh");
 const EXTRACT_GUEST_TEMPLATE: &str = include_str!("../templates/extract-guest.sh");
 const INJECT_TEMPLATE: &str = include_str!("../templates/inject-vm.sh");
@@ -85,6 +87,30 @@ table inet filter {
     }
 }"##;
 
+/// SSH key setup embedded into a generated script.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SshKeySetup {
+    None,
+    /// Create a fresh ed25519 key inside the VM.
+    Create,
+    /// Copy an existing key pair into the VM.
+    Import {
+        name: String,
+        private: String,
+        public: Option<String>,
+    },
+}
+
+impl SshKeySetup {
+    pub fn from_material(material: crate::host::SshKeyMaterial) -> Self {
+        SshKeySetup::Import {
+            name: material.name,
+            private: material.private,
+            public: material.public,
+        }
+    }
+}
+
 pub struct Options {
     pub disk_gib: u64,
     pub memory_gib: u64,
@@ -108,6 +134,8 @@ pub struct Options {
     pub git_config: Option<String>,
     /// openssh was requested for pulling/pushing over SSH
     pub git_ssh: bool,
+    /// SSH key copied into or created in the VM
+    pub ssh_key: SshKeySetup,
     /// clean the unused yay/pacman cache at the end of the install
     pub clean_cache: bool,
 }
@@ -191,7 +219,9 @@ sudo -u {user} -H /home/{user}/.opencode/bin/opencode --version
             &package_setup(&packages_to_install, &options.username),
         )
         .replace("@GIT_SETUP@", &git_setup(options))
-        .replace("@CACHE_CLEANUP@", &cache_cleanup(options));
+        .replace("@CACHE_CLEANUP@", &cache_cleanup(options))
+        // insert user key material last so placeholders inside it survive
+        .replace("@SSH_SETUP@", &ssh_target_setup(options));
 
     let resolv_fix = if options.net.needs_network() {
         "rm -f \"$MNT/etc/resolv.conf\"\nln -s /run/systemd/resolve/stub-resolv.conf \"$MNT/etc/resolv.conf\"\n"
@@ -219,8 +249,8 @@ sudo -u {user} -H /home/{user}/.opencode/bin/opencode --version
         .replace("@ISO_NAME@", ISO_NAME)
         .replace("@ISO_URL@", ISO_URL)
         .replace("@ISO_DIR@", &iso_dir_literal(&options.iso_dir))
-        .replace("@GUEST_SETUP@", &guest)
-        .replace("@DRIVER@", DRIVER_TEMPLATE.trim_end());
+        .replace("@DRIVER@", DRIVER_TEMPLATE.trim_end())
+        .replace("@GUEST_SETUP@", &guest);
 
     // ---- write -----------------------------------------------------------
     let mut written = Vec::new();
@@ -239,7 +269,7 @@ sudo -u {user} -H /home/{user}/.opencode/bin/opencode --version
     }
     let path = out.join("install-vm.sh");
     fs::write(&path, install)?;
-    make_executable(&path)?;
+    set_script_mode(&path, matches!(options.ssh_key, SshKeySetup::Import { .. }))?;
     written.push(path);
     Ok(written)
 }
@@ -485,7 +515,13 @@ pub fn read_run_config(dir: &Path) -> RunConfig {
                 .filter(|path| {
                     !matches!(
                         path.file_name().and_then(|name| name.to_str()),
-                        Some("install-vm.sh" | "expand-vm.sh" | "edit-net-vm.sh" | "extract-vm.sh")
+                        Some(
+                            "install-vm.sh"
+                                | "expand-vm.sh"
+                                | "edit-net-vm.sh"
+                                | "edit-ssh-vm.sh"
+                                | "extract-vm.sh"
+                        )
                     )
                 })
                 .collect();
@@ -656,6 +692,33 @@ pub fn generate_edit_net(
     Ok(path)
 }
 
+/// Generate `edit-ssh-vm.sh`: sets the VM user's SSH key offline.
+pub fn generate_edit_ssh(
+    disk: &str,
+    setup: &SshKeySetup,
+    iso_dir: &Path,
+    out: &Path,
+) -> io::Result<PathBuf> {
+    let guest = EDIT_SSH_GUEST_TEMPLATE.replace(
+        "@SSH_SETUP@",
+        &ssh_key_body(setup, "\"$MNT$TARGET_HOME/.ssh\"", "$TARGET_OWNER", "").trim_end(),
+    );
+
+    let script = EDIT_SSH_TEMPLATE
+        .replace("@VM_NAME@", VM_NAME)
+        .replace("@DISK@", disk)
+        .replace("@ISO_NAME@", ISO_NAME)
+        .replace("@ISO_URL@", ISO_URL)
+        .replace("@ISO_DIR@", &iso_dir_literal(iso_dir))
+        .replace("@DRIVER@", DRIVER_TEMPLATE.trim_end())
+        .replace("@GUEST_EDIT_SSH@", &guest);
+
+    let path = out.join("edit-ssh-vm.sh");
+    fs::write(&path, script)?;
+    set_script_mode(&path, matches!(setup, SshKeySetup::Import { .. }))?;
+    Ok(path)
+}
+
 /// Generate `extract-vm.sh`: copies a file/folder out of the VM image.
 pub fn generate_extract(
     disk: &str,
@@ -770,13 +833,22 @@ pub fn generate_inject(
 }
 
 fn make_executable(path: &Path) -> io::Result<()> {
+    set_file_mode(path, 0o755)
+}
+
+/// Scripts that embed a private SSH key are only readable by their owner.
+fn set_script_mode(path: &Path, embeds_private_key: bool) -> io::Result<()> {
+    set_file_mode(path, if embeds_private_key { 0o700 } else { 0o755 })
+}
+
+fn set_file_mode(path: &Path, mode: u32) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     }
     #[cfg(not(unix))]
-    let _ = path;
+    let _ = (path, mode);
     Ok(())
 }
 
@@ -1059,6 +1131,106 @@ fn package_setup(packages: &[PackageCheck], username: &str) -> String {
     script
 }
 
+/// Whether OpenSSH would try this key name automatically. Any other name
+/// needs an `IdentityFile` entry in `~/.ssh/config`.
+pub fn ssh_needs_identity_file(name: &str) -> bool {
+    !matches!(
+        name,
+        "id_rsa" | "id_dsa" | "id_ecdsa" | "id_ed25519" | "id_ecdsa_sk" | "id_ed25519_sk"
+    )
+}
+
+/// The OpenSSH config line for a non-standard key name.
+pub fn ssh_identity_line(name: &str) -> String {
+    let path = format!("~/.ssh/{name}");
+    if path.chars().any(char::is_whitespace) || path.contains('"') {
+        format!("IdentityFile \"{}\"", path.replace('"', "\\\""))
+    } else {
+        format!("IdentityFile {path}")
+    }
+}
+
+/// Heredoc delimiter for an embedded SSH key that does not appear in any
+/// of the key text lines.
+fn ssh_heredoc_delimiter(private: &str, public: Option<&str>) -> String {
+    let mut delimiter = String::from("SILICONBOX_SSH_KEY_EOF");
+    while private
+        .lines()
+        .chain(public.into_iter().flat_map(str::lines))
+        .any(|line| line.trim() == delimiter)
+    {
+        delimiter.push('_');
+    }
+    delimiter
+}
+
+fn heredoc_body(text: &str) -> String {
+    let mut text = text.to_string();
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text
+}
+
+/// Shell snippet that prepares `.ssh` and installs/creates the key.
+/// `ssh_dir` and `owner` are shell expressions; `keygen_prefix` lets the
+/// target install create the key as the VM user.
+fn ssh_key_body(setup: &SshKeySetup, ssh_dir: &str, owner: &str, keygen_prefix: &str) -> String {
+    let mut script = format!(
+        "SSH_DIR={ssh_dir}\ninstall -d -m 700 \"$SSH_DIR\"\nchmod 700 \"$SSH_DIR\"\nchown {owner} \"$SSH_DIR\"\n"
+    );
+    match setup {
+        SshKeySetup::None => script,
+        SshKeySetup::Create => {
+            script.push_str(&format!(
+                "if [ ! -f \"$SSH_DIR/id_ed25519\" ]; then\n    {keygen_prefix}ssh-keygen -q -t ed25519 -N '' -C 'silicon-box' -f \"$SSH_DIR/id_ed25519\"\nfi\nchmod 600 \"$SSH_DIR/id_ed25519\"\nchmod 644 \"$SSH_DIR/id_ed25519.pub\"\nchown {owner} \"$SSH_DIR/id_ed25519\" \"$SSH_DIR/id_ed25519.pub\"\n"
+            ));
+            script
+        }
+        SshKeySetup::Import {
+            name,
+            private,
+            public,
+        } => {
+            let quoted = shell_quote(name);
+            let key = format!("\"$SSH_DIR\"/{quoted}");
+            let pub_key = format!("\"$SSH_DIR\"/{}.pub", shell_quote(name));
+            let delimiter = ssh_heredoc_delimiter(private, public.as_deref());
+            script.push_str(&format!(
+                "cat > {key} <<'{delimiter}'\n{}{delimiter}\nchmod 600 {key}\nchown {owner} {key}\n",
+                heredoc_body(private),
+            ));
+            if let Some(public) = public {
+                script.push_str(&format!(
+                    "cat > {pub_key} <<'{delimiter}'\n{}{delimiter}\nchmod 644 {pub_key}\nchown {owner} {pub_key}\n",
+                    heredoc_body(public),
+                ));
+            }
+            if ssh_needs_identity_file(name) {
+                let line = ssh_identity_line(name);
+                script.push_str(&format!(
+                    "ssh_config=\"$SSH_DIR/config\"\ngrep -qxF -- {line_q} \"$ssh_config\" 2>/dev/null || printf '%s\\n' {line_q} >> \"$ssh_config\"\nchmod 600 \"$ssh_config\"\nchown {owner} \"$ssh_config\"\n",
+                    line_q = shell_quote(&line),
+                ));
+            }
+            script
+        }
+    }
+}
+
+fn ssh_target_setup(options: &Options) -> String {
+    if options.ssh_key == SshKeySetup::None {
+        return String::new();
+    }
+    let ssh_dir = shell_quote(&format!("/home/{}/.ssh", options.username));
+    let owner = format!("{}:", options.username);
+    let keygen_prefix = format!("sudo -u {} -H ", options.username);
+    format!(
+        "echo '### [target] ssh key'\n{}",
+        ssh_key_body(&options.ssh_key, &ssh_dir, &owner, &keygen_prefix)
+    )
+}
+
 /// Write the host's global git config into the VM user's home. A failure
 /// only warns: the VM install must still succeed.
 fn git_setup(options: &Options) -> String {
@@ -1139,6 +1311,7 @@ mod tests {
             git: false,
             git_config: None,
             git_ssh: false,
+            ssh_key: SshKeySetup::None,
             clean_cache: false,
         }
     }
@@ -1447,6 +1620,11 @@ mod tests {
         fs::write(
             dir.join("extract-vm.sh"),
             "#!/bin/bash\n# generated by silicon-box\nqemu-system-x86_64 -cdrom arch.iso -nographic\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("edit-ssh-vm.sh"),
+            "#!/bin/bash\nqemu-system-x86_64 -cdrom arch.iso -nographic\n",
         )
         .unwrap();
         fs::write(
@@ -1760,6 +1938,17 @@ mod tests {
         let files = vec![
             generate_expand("vm.qcow2", 20, &iso, &dir).unwrap(),
             generate_edit_net("vm.qcow2", NetMode::InternetOnly, &iso, &dir).unwrap(),
+            generate_edit_ssh(
+                "vm.qcow2",
+                &SshKeySetup::Import {
+                    name: "id_ed25519".into(),
+                    private: "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n".into(),
+                    public: None,
+                },
+                &iso,
+                &dir,
+            )
+            .unwrap(),
             generate_extract(
                 "vm.qcow2",
                 "/home/user",
@@ -1937,6 +2126,237 @@ mod tests {
         generate(&options(NetMode::InternetOnly), &[], &dir).unwrap();
         let install = fs::read_to_string(dir.join("install-vm.sh")).unwrap();
         assert!(!install.contains("### [target] cleaning the package cache'"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ssh_key_helpers_and_identity_lines() {
+        assert!(!ssh_needs_identity_file("id_ed25519"));
+        assert!(!ssh_needs_identity_file("id_rsa"));
+        assert!(ssh_needs_identity_file("deploy_key"));
+        assert_eq!(
+            ssh_identity_line("deploy_key"),
+            "IdentityFile ~/.ssh/deploy_key"
+        );
+        assert_eq!(
+            ssh_identity_line("my key"),
+            "IdentityFile \"~/.ssh/my key\""
+        );
+        assert_eq!(ssh_identity_line("a\"b"), "IdentityFile \"~/.ssh/a\\\"b\"");
+
+        assert_eq!(
+            ssh_heredoc_delimiter("key\n", None),
+            "SILICONBOX_SSH_KEY_EOF"
+        );
+        let private = "SILICONBOX_SSH_KEY_EOF\nSILICONBOX_SSH_KEY_EOF_\n";
+        assert_eq!(
+            ssh_heredoc_delimiter(private, Some("SILICONBOX_SSH_KEY_EOF__\n")),
+            "SILICONBOX_SSH_KEY_EOF___"
+        );
+        assert_eq!(heredoc_body("abc"), "abc\n");
+        assert_eq!(heredoc_body("abc\n"), "abc\n");
+    }
+
+    #[test]
+    fn ssh_keys_are_written_into_the_vm() {
+        let private =
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n";
+        let public = "ssh-ed25519 AAAAC3Nza me@laptop\n";
+
+        // imported: key and public key are embedded, quoted and protected
+        let dir = out_dir("ssh-import");
+        let mut opts = options(NetMode::InternetOnly);
+        opts.git_ssh = true;
+        opts.ssh_key = SshKeySetup::Import {
+            name: "custom key".into(),
+            private: private.into(),
+            public: Some(public.into()),
+        };
+        generate(&opts, &[], &dir).unwrap();
+        let install = fs::read_to_string(dir.join("install-vm.sh")).unwrap();
+        assert!(install.contains("### [target] ssh key"));
+        assert!(install.contains("SSH_DIR='/home/opencode/.ssh'"));
+        assert!(install.contains("install -d -m 700 \"$SSH_DIR\""));
+        assert!(install.contains("chmod 700 \"$SSH_DIR\""));
+        assert!(install.contains(
+            "cat > \"$SSH_DIR\"/'custom key' <<'SILICONBOX_SSH_KEY_EOF'\n-----BEGIN OPENSSH PRIVATE KEY-----"
+        ));
+        assert!(install.contains(
+            "cat > \"$SSH_DIR\"/'custom key'.pub <<'SILICONBOX_SSH_KEY_EOF'\nssh-ed25519"
+        ));
+        assert!(install.contains("chmod 600 \"$SSH_DIR\"/'custom key'"));
+        assert!(install.contains("chmod 644 \"$SSH_DIR\"/'custom key'.pub"));
+        assert!(install.contains("IdentityFile \"~/.ssh/custom key\""));
+        assert!(install.contains("pacman -S --noconfirm --needed 'openssh'"));
+        let out = std::process::Command::new("bash")
+            .arg("-n")
+            .arg(dir.join("install-vm.sh"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "install-vm.sh failed to parse:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.join("install-vm.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+
+        // created inside the VM
+        let dir = out_dir("ssh-create");
+        let mut opts = options(NetMode::InternetOnly);
+        opts.git_ssh = true;
+        opts.ssh_key = SshKeySetup::Create;
+        generate(&opts, &[], &dir).unwrap();
+        let install = fs::read_to_string(dir.join("install-vm.sh")).unwrap();
+        assert!(install.contains("### [target] ssh key"));
+        assert!(install.contains(
+            "sudo -u opencode -H ssh-keygen -q -t ed25519 -N '' -C 'silicon-box' -f \"$SSH_DIR/id_ed25519\""
+        ));
+        assert!(install.contains("chmod 600 \"$SSH_DIR/id_ed25519\""));
+        assert!(install.contains("chmod 644 \"$SSH_DIR/id_ed25519.pub\""));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.join("install-vm.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+
+        // no key: no ssh section at all
+        let dir = out_dir("ssh-none");
+        generate(&options(NetMode::InternetOnly), &[], &dir).unwrap();
+        let install = fs::read_to_string(dir.join("install-vm.sh")).unwrap();
+        assert!(!install.contains("### [target] ssh key"));
+        assert!(!install.contains("SSH_DIR="));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ssh_key_heredoc_delimiter_survives_collisions() {
+        let private = "-----BEGIN OPENSSH PRIVATE KEY-----\nSILICONBOX_SSH_KEY_EOF\n@DRIVER@\n@GIT_SETUP@\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n";
+        let dir = out_dir("ssh-collision");
+        let mut opts = options(NetMode::InternetOnly);
+        opts.git_ssh = true;
+        opts.ssh_key = SshKeySetup::Import {
+            name: "id_ed25519".into(),
+            private: private.into(),
+            public: None,
+        };
+        generate(&opts, &[], &dir).unwrap();
+        let install = fs::read_to_string(dir.join("install-vm.sh")).unwrap();
+        assert!(install.contains("<<'SILICONBOX_SSH_KEY_EOF_'"));
+        assert!(install.contains("SILICONBOX_SSH_KEY_EOF\n@DRIVER@\n@GIT_SETUP@\nAAAA"));
+        assert!(!install.contains("IdentityFile"));
+        // no public key file is written when only the private key exists
+        assert!(!install.contains("id_ed25519.pub <<"));
+        let out = std::process::Command::new("bash")
+            .arg("-n")
+            .arg(dir.join("install-vm.sh"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "install-vm.sh failed to parse:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn edit_ssh_script_updates_the_vm_offline() {
+        let dir = out_dir("edit-ssh");
+        let iso = dir.join("isos");
+        let private =
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n";
+        let path = generate_edit_ssh(
+            "vm.qcow2",
+            &SshKeySetup::Import {
+                name: "deploy".into(),
+                private: private.into(),
+                public: Some("ssh-ed25519 AAAA deploy\n".into()),
+            },
+            &iso,
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(path.file_name().unwrap(), "edit-ssh-vm.sh");
+        let script = fs::read_to_string(&path).unwrap();
+        assert!(script.contains("### [guest] ssh key"));
+        assert!(script.contains("TARGET_USER="));
+        assert!(script.contains("SSH_DIR=\"$MNT$TARGET_HOME/.ssh\""));
+        assert!(script.contains("install -d -m 700 \"$SSH_DIR\""));
+        assert!(script.contains("chmod 600 \"$SSH_DIR\"/'deploy'"));
+        assert!(script.contains("chmod 644 \"$SSH_DIR\"/'deploy'.pub"));
+        assert!(script.contains("IdentityFile ~/.ssh/deploy"));
+        assert!(script.contains(private.trim_end()));
+        assert!(!script.contains("@ISO_DIR@"));
+        assert!(!script.contains("@DISK@"));
+        assert!(!script.contains("@SSH_SETUP@"));
+        let outer = std::process::Command::new("bash")
+            .arg("-n")
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            outer.status.success(),
+            "edit-ssh-vm.sh failed to parse:\n{}",
+            String::from_utf8_lossy(&outer.stderr)
+        );
+        let guest = extract(&script, "SILICONBOX_GUEST_EOF");
+        let guest_file = dir.join("guest.sh");
+        fs::write(&guest_file, guest).unwrap();
+        let inner = std::process::Command::new("bash")
+            .arg("-n")
+            .arg(&guest_file)
+            .output()
+            .unwrap();
+        assert!(
+            inner.status.success(),
+            "edit-ssh guest failed to parse:\n{}",
+            String::from_utf8_lossy(&inner.stderr)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+
+        // no key: only the .ssh folder is prepared
+        let dir = out_dir("edit-ssh-none");
+        let path = generate_edit_ssh("vm.qcow2", &SshKeySetup::None, &iso, &dir).unwrap();
+        let script = fs::read_to_string(&path).unwrap();
+        assert!(script.contains("install -d -m 700 \"$SSH_DIR\""));
+        assert!(!script.contains("ssh-keygen"));
+        assert!(!script.contains("cat > \"$SSH_DIR\""));
+        fs::remove_dir_all(&dir).unwrap();
+
+        // create mode generates the key in the VM
+        let dir = out_dir("edit-ssh-create");
+        let path = generate_edit_ssh("vm.qcow2", &SshKeySetup::Create, &iso, &dir).unwrap();
+        let script = fs::read_to_string(&path).unwrap();
+        assert!(script.contains("ssh-keygen -q -t ed25519"));
+        assert!(script.contains("chmod 700 \"$SSH_DIR\""));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -1,6 +1,6 @@
 //! Shared types, constants and the installer job state.
 
-use crate::{input::TextInput, packages};
+use crate::{host, input::TextInput, packages};
 use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -41,6 +41,7 @@ pub enum Step {
     UsbSelect,
     Account,
     GitAsk,
+    SshKey,
     GuiAsk,
     EditorAsk,
     ToolSelect,
@@ -198,7 +199,7 @@ pub struct InjectItem {
 pub const ACCOUNT_FIELDS: [&str; 4] = ["Username", "Password", "Root password", "Auto login"];
 
 /// Keys and labels of the defaults stored in the registry settings table.
-pub const DEFAULT_KEYS: [(&str, &str); 10] = [
+pub const DEFAULT_KEYS: [(&str, &str); 11] = [
     ("default_disk", "Disk size (GiB)"),
     ("default_ram", "RAM (GiB)"),
     ("default_tool", "AI tool package"),
@@ -209,7 +210,113 @@ pub const DEFAULT_KEYS: [(&str, &str); 10] = [
     ("extract_cmd_global", "Extract command"),
     ("iso_dir", "ISO folder"),
     ("default_extract_dest", "Extract destination"),
+    ("default_ssh_key", "SSH key"),
 ];
+
+/// Which SSH key should be installed in a VM.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SshKeyChoice {
+    None,
+    /// Generate a fresh ed25519 key inside the VM.
+    Create,
+    /// Copy an existing key (from the host or the silicon-box library).
+    Import(host::SshKeyEntry),
+}
+
+impl SshKeyChoice {
+    /// Human readable summary used in the recap and defaults list.
+    pub fn summary(&self) -> String {
+        match self {
+            SshKeyChoice::None => "none".to_string(),
+            SshKeyChoice::Create => "create a new key in the VM".to_string(),
+            SshKeyChoice::Import(entry) => match entry.source {
+                host::SshKeySource::Host => format!("{} (this machine)", entry.name),
+                host::SshKeySource::Managed => {
+                    format!("{} (silicon-box)", entry.name)
+                }
+            },
+        }
+    }
+
+    /// Value stored in the registry for the `default_ssh_key` setting.
+    pub fn default_value(&self) -> String {
+        match self {
+            SshKeyChoice::None => "none".to_string(),
+            SshKeyChoice::Create => "create".to_string(),
+            SshKeyChoice::Import(entry) => {
+                let prefix = match entry.source {
+                    host::SshKeySource::Host => "import",
+                    host::SshKeySource::Managed => "managed",
+                };
+                format!("{prefix}:{}", entry.path.display())
+            }
+        }
+    }
+}
+
+/// The stored default SSH key value, parsed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SshKeyDefault {
+    None,
+    Create,
+    Managed(PathBuf),
+    Import(PathBuf),
+}
+
+impl SshKeyDefault {
+    pub fn label(&self) -> String {
+        match self {
+            SshKeyDefault::None => "None".to_string(),
+            SshKeyDefault::Create => "Create a new key in the VM".to_string(),
+            SshKeyDefault::Managed(path) => {
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.display().to_string());
+                format!("{name} (silicon-box: {})", path.display())
+            }
+            SshKeyDefault::Import(path) => format!("Import {}", path.display()),
+        }
+    }
+}
+
+/// Parse a stored default. An empty value means "not set".
+pub fn parse_ssh_key_default(value: &str) -> Option<SshKeyDefault> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if value == "none" {
+        return Some(SshKeyDefault::None);
+    }
+    if value == "create" {
+        return Some(SshKeyDefault::Create);
+    }
+    if let Some(path) = value.strip_prefix("managed:") {
+        return Some(SshKeyDefault::Managed(PathBuf::from(path)));
+    }
+    if let Some(path) = value.strip_prefix("import:") {
+        return Some(SshKeyDefault::Import(PathBuf::from(path)));
+    }
+    // be forgiving of hand-edited values: treat a path as an import
+    Some(SshKeyDefault::Import(PathBuf::from(value)))
+}
+
+/// Friendly value shown in the Defaults list.
+pub fn ssh_default_label(value: &str) -> String {
+    match parse_ssh_key_default(value) {
+        Some(default) => default.label(),
+        None => "(not set)".to_string(),
+    }
+}
+
+/// Where the shared SSH key screen was opened from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SshKeyOrigin {
+    Wizard,
+    Edit,
+    Defaults,
+}
 
 /// Initial values used when nothing is stored in the registry.
 pub const INITIAL_DISK: &str = "10";
@@ -228,13 +335,13 @@ pub const DEFAULT_EXTRACT_COMMAND: &str = r#"cp -a "$SRC" "$OUT"/"#;
 pub const TOOL_CANDIDATES: [(&str, &str); 11] = [
     ("opencode", "opencode"),
     ("Claude Code", "claude-code"),
-    ("Kilo CLI", "kilo-cli"),
+    ("Kilo CLI", "kilo-bin"),
     ("Aider", "aider-chat"),
-    ("Cline", "cline"),
+    ("Cline", "cline-cli"),
     ("Goose", "goose-cli"),
     ("Crush", "crush-bin"),
     ("Pi", "pi"),
-    ("Codex CLI", "codex-cli"),
+    ("Codex CLI", "openai-codex"),
     ("Gemini/Antigravity CLI", "gemini-cli"),
     ("Odysseus", "odysseus-ai"),
 ];
@@ -315,6 +422,14 @@ pub const EXPAND_STAGES: [&str; 6] = [
     "Finishing up",
 ];
 
+/// SSH-key-edit stages, in order.
+pub const EDIT_SSH_STAGES: [&str; 4] = [
+    "Preparing the Arch ISO",
+    "Booting the appliance",
+    "Updating the SSH key",
+    "Finishing up",
+];
+
 /// Connectivity-edit stages, in order.
 pub const EDIT_NET_STAGES: [&str; 4] = [
     "Preparing the Arch ISO",
@@ -344,6 +459,7 @@ pub enum Job {
     Install,
     Expand,
     EditNet,
+    EditSsh,
     Extract,
     Inject,
     UpdateIso,
@@ -355,6 +471,7 @@ impl Job {
             Job::Install => "install-vm.sh",
             Job::Expand => "expand-vm.sh",
             Job::EditNet => "edit-net-vm.sh",
+            Job::EditSsh => "edit-ssh-vm.sh",
             Job::Extract => "extract-vm.sh",
             Job::Inject => "inject-vm.sh",
             Job::UpdateIso => "update-iso.sh",
@@ -366,6 +483,7 @@ impl Job {
             Job::Install => &STAGES,
             Job::Expand => &EXPAND_STAGES,
             Job::EditNet => &EDIT_NET_STAGES,
+            Job::EditSsh => &EDIT_SSH_STAGES,
             Job::Extract | Job::Inject => &EXTRACT_STAGES,
             Job::UpdateIso => &UPDATE_STAGES,
         }
@@ -376,6 +494,7 @@ impl Job {
             Job::Install => "VM created successfully!",
             Job::Expand => "VM expanded successfully!",
             Job::EditNet => "Connectivity updated!",
+            Job::EditSsh => "SSH key updated!",
             Job::Extract => "Files extracted!",
             Job::Inject => "Files injected!",
             Job::UpdateIso => "Arch ISO updated!",
@@ -388,6 +507,7 @@ impl Job {
             Job::Install => "creating a VM",
             Job::Expand => "expanding the VM disk",
             Job::EditNet => "editing the VM connectivity",
+            Job::EditSsh => "editing the VM SSH key",
             Job::Extract => "extracting files",
             Job::Inject => "injecting files",
             Job::UpdateIso => "updating the Arch ISO",
@@ -541,6 +661,17 @@ pub fn stage_for_line(job: Job, line: &str) -> Option<usize> {
             } else if line.contains(">> booting the appliance") {
                 1
             } else if line.contains("### [guest] firewall") {
+                2
+            } else {
+                return None;
+            }
+        }
+        Job::EditSsh => {
+            if line.contains(">> downloading") || line.contains(">> extracting kernel") {
+                0
+            } else if line.contains(">> booting the appliance") {
+                1
+            } else if line.contains("### [guest] ssh key") {
                 2
             } else {
                 return None;

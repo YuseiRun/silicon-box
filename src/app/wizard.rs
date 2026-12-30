@@ -94,6 +94,7 @@ impl App {
     }
 
     pub(super) fn write_scripts(&self, out: &Path) -> Result<Vec<PathBuf>, String> {
+        let ssh_key = self.ssh_key_setup()?;
         let options = generate::Options {
             disk_gib: self.disk_gib.unwrap_or(10),
             memory_gib: self.memory_gib.unwrap_or(4),
@@ -118,6 +119,7 @@ impl App {
             git: self.git,
             git_config: self.git_config.clone(),
             git_ssh: self.git_ssh,
+            ssh_key,
             clean_cache: self.clean_cache,
         };
         let selected = self.selected_usbs();
@@ -169,6 +171,7 @@ impl App {
             .filter(|value| !value.is_empty())
             .unwrap_or_else(default_extract_dest);
         self.cap_disk_to_free_space();
+        self.apply_default_ssh_key();
     }
 
     pub(super) fn refresh_free_disk(&mut self) {
@@ -639,11 +642,13 @@ impl App {
                 self.git_ssh = true;
                 self.git_ssh_prompt = false;
                 self.error = None;
-                self.step = Step::GuiAsk;
+                self.open_wizard_ssh_key();
             }
             KeyCode::Char('n') | KeyCode::Char('N') if self.git_ssh_prompt => {
                 self.git_ssh = false;
                 self.git_ssh_prompt = false;
+                self.ssh_key = SshKeyChoice::None;
+                self.ssh_key_warning = None;
                 self.error = None;
                 self.step = Step::GuiAsk;
             }
@@ -688,6 +693,9 @@ impl App {
                 self.git_ssh_prompt = false;
                 self.git_config = None;
                 self.git_config_warning = None;
+                self.git_ssh = false;
+                self.ssh_key = SshKeyChoice::None;
+                self.ssh_key_warning = None;
                 self.error = None;
                 self.step = Step::GuiAsk;
             }
@@ -1505,7 +1513,11 @@ mod tests {
         press(app, KeyCode::Char('y'));
         assert!(app.git_ssh);
         assert!(!app.git_ssh_prompt);
+        assert_eq!(app.step, Step::SshKey);
+        // choosing a key continues to GUI; none is the default row
+        press(app, KeyCode::Enter);
         assert_eq!(app.step, Step::GuiAsk);
+        assert_eq!(app.ssh_key, SshKeyChoice::None);
 
         app.step = Step::GitAsk;
         app.git_config_prompt = false;

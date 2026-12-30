@@ -12,9 +12,9 @@ use crate::{
     app::{
         ACCOUNT_FIELDS, App, DEFAULT_EXTRACT_COMMAND, DEFAULT_KEYS, DiskVerdict, Editor,
         INITIAL_DISK, INITIAL_RAM, Job, NetMode, Step, SudoMode, UsbRuleAction,
-        default_extract_dest, default_vm_dir,
+        default_extract_dest, default_vm_dir, ssh_default_label,
     },
-    generate,
+    generate, host,
     input::{Mode, TextInput},
     packages::{PackageCheck, Source},
     profiles, theme,
@@ -112,6 +112,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 Step::UsbSelect => draw_usb_select(frame, app, cols[0]),
                 Step::Account => draw_account(frame, app, cols[0]),
                 Step::GitAsk => draw_git_ask(frame, app, cols[0]),
+                Step::SshKey => draw_ssh_key(frame, app, cols[0]),
                 Step::GuiAsk => draw_gui_ask(frame, app, cols[0]),
                 Step::EditorAsk => draw_editor_ask(frame, app, cols[0]),
                 Step::ToolSelect => draw_tool_select(frame, app, cols[0]),
@@ -384,6 +385,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         Step::Network => "j/k: choose   Enter: next   h/Esc: back",
         Step::UsbAsk => "y/n   h/Esc: back",
         Step::GitAsk => "y/n   h/Esc: back",
+        Step::SshKey => "j/k: choose   Enter: select   n: new key   h/Esc: back",
         Step::GuiAsk => "y/n   h/Esc: back",
         Step::EditorAsk => "j/k: choose   Enter: next   h/Esc: back",
         Step::ToolSelect => "j/k: choose   a: add a package   Enter: next   h/Esc: back",
@@ -406,6 +408,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         Step::Installing => match app.install.as_ref().map(|state| state.job) {
             Some(Job::Expand) => "expanding the disk... this takes a few minutes",
             Some(Job::EditNet) => "updating connectivity... this takes a minute",
+            Some(Job::EditSsh) => "updating the SSH key... this takes a minute",
             Some(Job::Extract) => "extracting files from the VM... this takes a few minutes",
             Some(Job::UpdateIso) => "downloading the new Arch ISO...",
             _ => "installing the VM... this can take 10-20 minutes",
@@ -816,6 +819,8 @@ fn draw_defaults(frame: &mut Frame, app: &App, area: Rect) {
                 generate::default_iso_dir().display().to_string()
             } else if index == 9 && value.is_empty() {
                 default_extract_dest()
+            } else if DEFAULT_KEYS[index].0 == "default_ssh_key" {
+                ssh_default_label(&value)
             } else if value.is_empty() {
                 "(not set)".to_string()
             } else {
@@ -904,7 +909,7 @@ fn draw_profile_select(frame: &mut Frame, app: &App, area: Rect) {
     let rows = Layout::vertical([Constraint::Length(3), Constraint::Min(1)]).split(area);
     frame.render_widget(
         Paragraph::new(vec![
-            heading("Step 1/14 - Profile"),
+            heading("Step 1/15 - Profile"),
             Line::from(Span::styled(
                 "Pick the defaults this VM starts from; the wizard is pre-filled from it.",
                 dim(),
@@ -1462,7 +1467,7 @@ fn ram_host_lines(app: &App, show_requirement: bool) -> Vec<Line<'static>> {
 
 fn draw_ram(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 3/14 - RAM"),
+        heading("Step 3/15 - RAM"),
         Line::from(""),
         Line::from("How much RAM should the VM get?"),
         Line::from(""),
@@ -1511,7 +1516,7 @@ fn draw_edit_memory(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_disk_size(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 2/14 - Disk size"),
+        heading("Step 2/15 - Disk size"),
         Line::from(""),
         Line::from("How large should the VM disk be?"),
         Line::from(""),
@@ -1609,7 +1614,7 @@ fn draw_net_list(frame: &mut Frame, app: &App, area: Rect, title: &str) {
 fn draw_network(frame: &mut Frame, app: &App, area: Rect) {
     let rows = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).split(area);
     frame.render_widget(
-        Paragraph::new(vec![heading("Step 4/14 - Network access"), Line::from("")]),
+        Paragraph::new(vec![heading("Step 4/15 - Network access"), Line::from("")]),
         rows[0],
     );
     draw_net_list(frame, app, rows[1], "Network access");
@@ -1652,6 +1657,7 @@ fn draw_edit_menu(frame: &mut Frame, app: &App, area: Rect) {
         ListItem::new("Edit nickname     - rename the VM in the lists"),
         ListItem::new("Connect a launch script - use an existing boot script"),
         ListItem::new("Edit extract command - how files are copied out"),
+        ListItem::new("Edit SSH key      - create or import an SSH key"),
         ListItem::new("Back"),
     ];
     let list = List::new(items)
@@ -1668,7 +1674,7 @@ fn draw_edit_menu(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_usb_ask(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 5/14 - USB devices"),
+        heading("Step 5/15 - USB devices"),
         Line::from(""),
         Line::from("Do you need access to specific USB devices?"),
         Line::from(""),
@@ -1863,7 +1869,7 @@ fn draw_account(frame: &mut Frame, app: &mut App, area: Rect) {
     .split(area);
 
     frame.render_widget(
-        Paragraph::new(vec![heading("Step 6/14 - Account"), Line::from("")]),
+        Paragraph::new(vec![heading("Step 6/15 - Account"), Line::from("")]),
         rows[0],
     );
 
@@ -1981,6 +1987,10 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
         Span::raw(if app.autologin { "yes" } else { "no" }),
     ]));
     lines.push(Line::from(vec![
+        Span::styled("SSH key:    ", label),
+        Span::raw(app.ssh_key.summary()),
+    ]));
+    lines.push(Line::from(vec![
         Span::styled("GUI tools:  ", label),
         Span::raw(if app.gui { "yes" } else { "no" }),
     ]));
@@ -2060,7 +2070,7 @@ fn package_line(package: &PackageCheck) -> Line<'static> {
 
 fn draw_git_ask(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 7/14 - Git"),
+        heading("Step 7/15 - Git"),
         Line::from(""),
         Line::from("Do you want to use git in the VM?"),
         Line::from(""),
@@ -2109,9 +2119,85 @@ fn draw_git_ask(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
 
+fn draw_ssh_key(frame: &mut Frame, app: &App, area: Rect) {
+    let rows = Layout::vertical([
+        Constraint::Length(4),
+        Constraint::Min(1),
+        Constraint::Length(5),
+    ])
+    .split(area);
+
+    let title = match app.ssh_key_origin {
+        crate::app::SshKeyOrigin::Wizard => "Step 8/15 - SSH key",
+        crate::app::SshKeyOrigin::Edit => "Edit SSH key",
+        crate::app::SshKeyOrigin::Defaults => "Default: SSH key",
+    };
+    frame.render_widget(
+        Paragraph::new(vec![
+            heading(title),
+            Line::from(""),
+            Line::from(Span::styled(
+                "Pick an SSH key for the VM user. Private keys are never shown.",
+                dim(),
+            )),
+        ]),
+        rows[0],
+    );
+
+    let mut items = vec![
+        ListItem::new("None              - do not add an SSH key"),
+        ListItem::new("Create            - generate a new ed25519 key in the VM"),
+    ];
+    let home = app.ssh_home_dir();
+    for entry in &app.ssh_key_entries {
+        let comment = entry.comment.as_deref().unwrap_or("no comment");
+        let path = host::display_path(&entry.path, &home);
+        items.push(ListItem::new(format!(
+            "{:<17} {:<11} {}   {}",
+            entry.name,
+            entry.source.label(),
+            comment,
+            path
+        )));
+    }
+
+    let list = List::new(items)
+        .block(
+            Block::default()
+                .borders(Borders::BOTTOM)
+                .border_style(dim()),
+        )
+        .highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(theme::theme().accent)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("> ");
+    let mut state = ListState::default().with_selected(Some(app.ssh_key_index));
+    frame.render_stateful_widget(list, rows[1], &mut state);
+
+    let mut help: Vec<Line> = Vec::new();
+    help.push(Line::from(Span::styled(
+        format!(
+            "Keys: {} and the silicon-box library (n: new key).",
+            host::display_path(&home.join(".ssh"), &home)
+        ),
+        dim(),
+    )));
+    if let Some(warning) = &app.ssh_key_warning {
+        help.push(Line::from(Span::styled(
+            warning.clone(),
+            Style::default().fg(theme::theme().warning),
+        )));
+    }
+    push_error(&mut help, app);
+    frame.render_widget(Paragraph::new(help).wrap(Wrap { trim: false }), rows[2]);
+}
+
 fn draw_gui_ask(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 8/14 - GUI application"),
+        heading("Step 9/15 - GUI application"),
         Line::from(""),
         Line::from("Do you plan on making a GUI application?"),
         Line::from(""),
@@ -2140,7 +2226,7 @@ fn draw_editor_ask(frame: &mut Frame, app: &App, area: Rect) {
     let rows = Layout::vertical([Constraint::Length(3), Constraint::Min(1)]).split(area);
     frame.render_widget(
         Paragraph::new(vec![
-            heading("Step 9/14 - Editor"),
+            heading("Step 10/15 - Editor"),
             Line::from(""),
             Line::from("Which editor should the VM get?"),
         ]),
@@ -2171,7 +2257,7 @@ fn draw_tool_select(frame: &mut Frame, app: &App, area: Rect) {
     .split(area);
     frame.render_widget(
         Paragraph::new(vec![
-            heading("Step 10/14 - AI coding tool"),
+            heading("Step 11/15 - AI coding tool"),
             Line::from(""),
             Line::from(Span::styled(
                 if app.tools_loading {
@@ -2258,7 +2344,7 @@ fn draw_tool_add(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_packages(frame: &mut Frame, app: &App, area: Rect) {
     let lines = vec![
-        heading("Step 11/14 - Packages"),
+        heading("Step 12/15 - Packages"),
         Line::from(""),
         Line::from("Extra packages to install (comma separated, optional):"),
         Line::from(""),
@@ -2283,7 +2369,7 @@ fn draw_packages(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_cache_ask(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 12/14 - Cache cleanup"),
+        heading("Step 13/15 - Cache cleanup"),
         Line::from(""),
         Line::from("Clean up the unused yay/pacman cache to free space?"),
         Line::from(""),
@@ -2312,7 +2398,7 @@ fn draw_cache_ask(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_filename(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 13/14 - Launch script"),
+        heading("Step 14/15 - Launch script"),
         Line::from(""),
         Line::from("Name of the script that will boot the VM:"),
         Line::from(""),
@@ -2348,7 +2434,7 @@ fn draw_filename(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_nickname(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 14/14 - Nickname"),
+        heading("Step 15/15 - Nickname"),
         Line::from(""),
         Line::from("Nickname shown in the VM lists:"),
         Line::from(""),
@@ -2562,6 +2648,7 @@ fn draw_confirm(frame: &mut Frame, app: &App, area: Rect) {
         text
     };
     lines.push(recap_line("Git", &git));
+    lines.push(recap_line("SSH key", &app.ssh_key.summary()));
     let cache = if !app.clean_cache {
         "no".to_string()
     } else if app.cache_prompt_skip {
@@ -2807,6 +2894,9 @@ fn draw_done(frame: &mut Frame, app: &App, area: Rect) {
             } else if job == Job::EditNet {
                 lines.push(Line::from(""));
                 lines.push(recap_line("Network", app.net_mode().label()));
+            } else if job == Job::EditSsh {
+                lines.push(Line::from(""));
+                lines.push(recap_line("SSH key", &app.ssh_key.summary()));
             } else if job == Job::UpdateIso {
                 lines.push(Line::from(""));
                 lines.push(recap_line(
@@ -2826,6 +2916,7 @@ fn draw_done(frame: &mut Frame, app: &App, area: Rect) {
                 Job::Install => "VM creation failed",
                 Job::Expand => "Expand failed",
                 Job::EditNet => "Connectivity update failed",
+                Job::EditSsh => "SSH key update failed",
                 Job::Extract => "Extract failed",
                 Job::Inject => "Inject failed",
                 Job::UpdateIso => "ISO update failed",
@@ -2994,6 +3085,7 @@ mod tests {
             Step::UsbAsk,
             Step::UsbSelect,
             Step::Account,
+            Step::SshKey,
             Step::GuiAsk,
             Step::EditorAsk,
             Step::ToolSelect,
@@ -3186,6 +3278,74 @@ mod tests {
         assert!(render(&mut app).contains("Cache cleanup prompt: ask"));
         app.cache_prompt_skip = true;
         assert!(render(&mut app).contains("don't ask (always clean)"));
+    }
+
+    #[test]
+    fn ssh_key_screen_renders_choices_without_key_material() {
+        let mut app = app_at(Step::SshKey);
+        app.ssh_home = Some(std::path::PathBuf::from("/home/me"));
+        app.ssh_key_entries = vec![crate::host::SshKeyEntry {
+            name: "id_ed25519".into(),
+            path: std::path::PathBuf::from("/home/me/.ssh/id_ed25519"),
+            public_path: None,
+            comment: Some("me@laptop".into()),
+            source: crate::host::SshKeySource::Host,
+        }];
+        app.ssh_key_index = 2;
+        let text = render(&mut app);
+        assert!(text.contains("Step 8/15 - SSH key"));
+        assert!(text.contains("None"));
+        assert!(text.contains("Create"));
+        assert!(text.contains("id_ed25519"));
+        assert!(text.contains("this machine"));
+        assert!(text.contains("me@laptop"));
+        assert!(text.contains("~/.ssh/id_ed25519"));
+        assert!(text.contains("Keys: ~/.ssh"));
+        assert!(!text.contains("PRIVATE KEY"));
+
+        app.ssh_key_origin = crate::app::SshKeyOrigin::Edit;
+        app.ssh_key_warning = Some("Saved SSH key is gone".into());
+        app.error = Some("ssh-keygen failed".into());
+        let text = render(&mut app);
+        assert!(text.contains("Edit SSH key"));
+        assert!(text.contains("Saved SSH key is gone"));
+        assert!(text.contains("ssh-keygen failed"));
+
+        app.ssh_key_origin = crate::app::SshKeyOrigin::Defaults;
+        let text = render(&mut app);
+        assert!(text.contains("Default: SSH key"));
+    }
+
+    #[test]
+    fn ssh_default_is_shown_in_defaults_and_confirm() {
+        let mut temp = crate::app::testing::temp_app("ui-ssh-default");
+        let app = &mut temp.app;
+        app.step = Step::Defaults;
+        app.registry
+            .as_ref()
+            .unwrap()
+            .set_setting("default_ssh_key", "create")
+            .unwrap();
+        let text = render(app);
+        assert!(text.contains("SSH key"));
+        assert!(text.contains("Create a new key in the VM"));
+
+        app.registry
+            .as_ref()
+            .unwrap()
+            .set_setting("default_ssh_key", "import:/keys/deploy")
+            .unwrap();
+        let text = render(app);
+        assert!(text.contains("Import /keys/deploy"));
+
+        let mut app = app_at(Step::Confirm);
+        app.ssh_key = crate::app::SshKeyChoice::Create;
+        let text = render(&mut app);
+        assert!(text.contains("create a new key in the VM"));
+
+        let mut app = app_at(Step::EditMenu);
+        let text = render(&mut app);
+        assert!(text.contains("Edit SSH key"));
     }
 
     #[test]

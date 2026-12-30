@@ -309,6 +309,10 @@ impl App {
             }
             KeyCode::Enter | KeyCode::Char('l') => {
                 if self.defaults_index < DEFAULT_KEYS.len() {
+                    if DEFAULT_KEYS[self.defaults_index].0 == "default_ssh_key" {
+                        self.open_defaults_ssh_key();
+                        return;
+                    }
                     self.default_edit_masked = self.defaults_index == 4;
                     let current = self.default_value(self.defaults_index);
                     self.default_edit_input = if self.default_edit_masked {

@@ -335,13 +335,13 @@ pub const DEFAULT_EXTRACT_COMMAND: &str = r#"cp -a "$SRC" "$OUT"/"#;
 pub const TOOL_CANDIDATES: [(&str, &str); 11] = [
     ("opencode", "opencode"),
     ("Claude Code", "claude-code"),
-    ("Kilo CLI", "kilo-cli"),
+    ("Kilo CLI", "kilo-bin"),
     ("Aider", "aider-chat"),
-    ("Cline", "cline"),
+    ("Cline", "cline-cli"),
     ("Goose", "goose-cli"),
     ("Crush", "crush-bin"),
     ("Pi", "pi"),
-    ("Codex CLI", "codex-cli"),
+    ("Codex CLI", "openai-codex"),
     ("Gemini/Antigravity CLI", "gemini-cli"),
     ("Odysseus", "odysseus-ai"),
 ];

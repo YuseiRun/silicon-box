@@ -28,6 +28,7 @@ mod profiles;
 mod registry;
 mod theme;
 mod ui;
+mod update;
 mod usb;
 
 fn main() -> io::Result<()> {
@@ -43,6 +44,7 @@ fn main() -> io::Result<()> {
 
     let mut app = app::App::new(usb::scan());
     app.ensure_presets();
+    app.start_update_check();
     let result = run(&mut terminal, &mut app);
 
     disable_raw_mode()?;
@@ -57,6 +59,9 @@ fn main() -> io::Result<()> {
     if result.is_ok() {
         // leave a clean screen behind (scrollback keeps the VM output)
         execute!(io::stdout(), Clear(ClearType::All), MoveTo(0, 0))?;
+        if let Some(plan) = app.restart.take() {
+            return update::install::launch_restart(&plan).map_err(io::Error::other);
+        }
     }
 
     result
@@ -74,6 +79,7 @@ fn run<B: ratatui::backend::Backend>(
         terminal.draw(|frame| ui::draw(frame, app))?;
         app.poll_install();
         app.poll_tools();
+        app.poll_update();
 
         if let Some(script) = app.pending_run.take() {
             // suspend the TUI and let the VM own the terminal

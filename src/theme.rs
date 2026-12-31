@@ -5,6 +5,8 @@ use ratatui::style::Color;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Theme {
     pub name: &'static str,
+    /// main foreground text color
+    pub text: Color,
     pub accent: Color,
     /// editable values / selections
     pub input: Color,
@@ -19,6 +21,7 @@ pub struct Theme {
 pub const THEMES: [Theme; 10] = [
     Theme {
         name: "silwave",
+        text: Color::White,
         accent: Color::Cyan,
         input: Color::Yellow,
         success: Color::Green,
@@ -35,6 +38,7 @@ pub const THEMES: [Theme; 10] = [
     },
     Theme {
         name: "Catppuccin Mocha",
+        text: Color::Rgb(0xCD, 0xD6, 0xF4),
         accent: Color::Rgb(0x89, 0xB4, 0xFA),
         input: Color::Rgb(0xF9, 0xE2, 0xAF),
         success: Color::Rgb(0xA6, 0xE3, 0xA1),
@@ -51,6 +55,7 @@ pub const THEMES: [Theme; 10] = [
     },
     Theme {
         name: "Dracula",
+        text: Color::Rgb(0xF8, 0xF8, 0xF2),
         accent: Color::Rgb(0xBD, 0x93, 0xF9),
         input: Color::Rgb(0xF1, 0xFA, 0x8C),
         success: Color::Rgb(0x50, 0xFA, 0x7B),
@@ -67,6 +72,7 @@ pub const THEMES: [Theme; 10] = [
     },
     Theme {
         name: "Nord",
+        text: Color::Rgb(0xEC, 0xEF, 0xF4),
         accent: Color::Rgb(0x88, 0xC0, 0xD0),
         input: Color::Rgb(0xEB, 0xCB, 0x8B),
         success: Color::Rgb(0xA3, 0xBE, 0x8C),
@@ -83,6 +89,7 @@ pub const THEMES: [Theme; 10] = [
     },
     Theme {
         name: "Gruvbox Dark",
+        text: Color::Rgb(0xEB, 0xDB, 0xB2),
         accent: Color::Rgb(0xFA, 0xBD, 0x2F),
         input: Color::Rgb(0xFA, 0xBD, 0x2F),
         success: Color::Rgb(0xB8, 0xBB, 0x26),
@@ -99,6 +106,7 @@ pub const THEMES: [Theme; 10] = [
     },
     Theme {
         name: "Tokyo Night",
+        text: Color::Rgb(0xC0, 0xCA, 0xF5),
         accent: Color::Rgb(0x7A, 0xA2, 0xF7),
         input: Color::Rgb(0xE0, 0xAF, 0x68),
         success: Color::Rgb(0x9E, 0xCE, 0x6A),
@@ -115,6 +123,7 @@ pub const THEMES: [Theme; 10] = [
     },
     Theme {
         name: "Solarized Dark",
+        text: Color::Rgb(0x93, 0xA1, 0xA1),
         accent: Color::Rgb(0x26, 0x8B, 0xD2),
         input: Color::Rgb(0xB5, 0x89, 0x00),
         success: Color::Rgb(0x85, 0x99, 0x00),
@@ -131,6 +140,7 @@ pub const THEMES: [Theme; 10] = [
     },
     Theme {
         name: "One Dark",
+        text: Color::Rgb(0xAB, 0xB2, 0xBF),
         accent: Color::Rgb(0x61, 0xAF, 0xEF),
         input: Color::Rgb(0xE5, 0xC0, 0x7B),
         success: Color::Rgb(0x98, 0xC3, 0x79),
@@ -147,6 +157,7 @@ pub const THEMES: [Theme; 10] = [
     },
     Theme {
         name: "Monokai",
+        text: Color::Rgb(0xF8, 0xF8, 0xF2),
         accent: Color::Rgb(0x66, 0xD9, 0xEF),
         input: Color::Rgb(0xE6, 0xDB, 0x74),
         success: Color::Rgb(0xA6, 0xE2, 0x2E),
@@ -163,6 +174,7 @@ pub const THEMES: [Theme; 10] = [
     },
     Theme {
         name: "Rose Pine",
+        text: Color::Rgb(0xE0, 0xDE, 0xF4),
         accent: Color::Rgb(0xC4, 0xA7, 0xE7),
         input: Color::Rgb(0xF6, 0xC1, 0x77),
         success: Color::Rgb(0x9C, 0xCF, 0xD8),
@@ -206,6 +218,14 @@ mod tests {
         names.sort();
         names.dedup();
         assert_eq!(names.len(), THEMES.len());
+    }
+
+    #[test]
+    fn every_theme_defines_a_text_color() {
+        for theme in THEMES {
+            assert_ne!(theme.text, Color::Reset, "{} has no text color", theme.name);
+            assert_ne!(theme.text, Color::Black, "{} uses black text", theme.name);
+        }
     }
 
     #[test]

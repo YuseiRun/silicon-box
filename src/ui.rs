@@ -362,8 +362,12 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         Step::Themes => "j/k: preview   Enter: keep   h/Esc: revert",
         Step::Defaults => "j/k: choose   Enter: edit   h/Esc: back",
         Step::DefaultEdit => "type a value   Enter: save   h/Esc: cancel",
-        Step::Profiles => "j/k: choose   Enter: edit   n: new   d: delete   h/Esc: back",
-        Step::ProfileSelect => "j/k: choose   Enter: use this profile   h/Esc: back",
+        Step::Profiles => {
+            "j/k: choose   Left/Right: min/recommended   Enter: edit   n: new   d: delete   h/Esc: back"
+        }
+        Step::ProfileSelect => {
+            "j/k: choose   Left/Right: min/recommended   Enter: use this profile   h/Esc: back"
+        }
         Step::ProfileName => "type a name   Tab: start from   Enter: save   h/Esc: back",
         Step::ProfileConflict => "o: overwrite   v: add a version   Esc: back",
         Step::VmMenu => "j/k: choose   Enter: select   h/Esc: back",
@@ -886,32 +890,156 @@ fn draw_default_edit(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
 
-/// "20 GiB disk, 4 GiB RAM - python python-pip" for a profile in the wizard.
-fn profile_summary(app: &App, id: Option<i64>) -> String {
-    let get = |key: &str| -> Option<String> {
-        let registry = app.registry.as_ref()?;
-        match id {
-            Some(id) => registry.profile_setting(id, key),
-            None => registry.setting(key),
-        }
+const PROFILE_NAME_WIDTH: usize = 24;
+const PROFILE_VARIANT_WIDTH: usize = 21;
+const PROFILE_STORAGE_WIDTH: usize = 9;
+const PROFILE_RAM_WIDTH: usize = 7;
+const PROFILE_FIXED_WIDTH: usize = PROFILE_NAME_WIDTH
+    + 1
+    + PROFILE_VARIANT_WIDTH
+    + 1
+    + PROFILE_STORAGE_WIDTH
+    + 1
+    + PROFILE_RAM_WIDTH
+    + 1;
+
+/// Clip or pad text to a fixed display width.
+fn fit_width(text: &str, width: usize) -> String {
+    let mut out: String = text.chars().take(width).collect();
+    let len = out.chars().count();
+    if len < width {
+        out.push_str(&" ".repeat(width - len));
+    }
+    out
+}
+
+fn profile_table_header(content_width: usize) -> Line<'static> {
+    let packages_width = content_width.saturating_sub(PROFILE_FIXED_WIDTH);
+    Line::from(Span::styled(
+        format!(
+            "  {:<name$} {:<variant$} {:<storage$} {:<ram$} {}",
+            "Name",
+            "Profile",
+            "Storage",
+            "RAM",
+            fit_width("Packages", packages_width),
+            name = PROFILE_NAME_WIDTH,
+            variant = PROFILE_VARIANT_WIDTH,
+            storage = PROFILE_STORAGE_WIDTH,
+            ram = PROFILE_RAM_WIDTH,
+        ),
+        bold(),
+    ))
+}
+
+fn profile_values(app: &App, id: Option<i64>) -> (String, String, String) {
+    let disk = app
+        .profile_setting_for(id, "default_disk")
+        .unwrap_or_else(|| INITIAL_DISK.to_string());
+    let ram = app
+        .profile_setting_for(id, "default_ram")
+        .unwrap_or_else(|| INITIAL_RAM.to_string());
+    let packages = app
+        .profile_setting_for(id, "default_packages")
+        .unwrap_or_default();
+    (format!("{disk} GiB"), format!("{ram} GiB"), packages)
+}
+
+fn active_variant_style() -> Style {
+    let theme = theme::theme();
+    Style::default()
+        .fg(theme.text)
+        .bg(theme.muted)
+        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+}
+
+fn normal_variant_style() -> Style {
+    Style::default().fg(theme::theme().text)
+}
+
+fn profile_variant_spans(app: &App, row: &profiles::ProfileRow<i64>) -> Vec<Span<'static>> {
+    let normal = normal_variant_style();
+    let Some(_) = row.language else {
+        return vec![Span::styled(fit_width("-", PROFILE_VARIANT_WIDTH), normal)];
     };
-    let disk = get("default_disk").unwrap_or_else(|| INITIAL_DISK.to_string());
-    let ram = get("default_ram").unwrap_or_else(|| INITIAL_RAM.to_string());
-    let packages = get("default_packages").unwrap_or_default();
-    if packages.trim().is_empty() {
-        format!("{disk} GiB disk, {ram} GiB RAM")
+    if !row.has_both() {
+        let label = if row.min.is_some() {
+            "min"
+        } else {
+            "recommended"
+        };
+        return vec![Span::styled(
+            fit_width(label, PROFILE_VARIANT_WIDTH),
+            normal,
+        )];
+    }
+    let active = app.profile_row_variant(row).unwrap_or(app.stats_mode);
+    let active_style = active_variant_style();
+    let min_style = if active == profiles::Variant::Min {
+        active_style
     } else {
-        format!("{disk} GiB disk, {ram} GiB RAM - {packages}")
+        normal
+    };
+    let rec_style = if active == profiles::Variant::Recommended {
+        active_style
+    } else {
+        normal
+    };
+    vec![
+        Span::styled("‹ ", normal),
+        Span::styled("min", min_style),
+        Span::styled(" | ", normal),
+        Span::styled("recommended", rec_style),
+        Span::styled(" ›", normal),
+    ]
+}
+
+fn profile_row_line(
+    app: &App,
+    row: &profiles::ProfileRow<i64>,
+    name: &str,
+    content_width: usize,
+) -> Line<'static> {
+    let packages_width = content_width.saturating_sub(PROFILE_FIXED_WIDTH);
+    let id = app.profile_row_id(row);
+    let (storage, ram, packages) = profile_values(app, id);
+    let mut spans = vec![
+        Span::raw(fit_width(name, PROFILE_NAME_WIDTH)),
+        Span::raw(" "),
+    ];
+    spans.extend(profile_variant_spans(app, row));
+    spans.push(Span::raw(format!(
+        " {:<storage$} {:<ram$} {}",
+        fit_width(&storage, PROFILE_STORAGE_WIDTH),
+        fit_width(&ram, PROFILE_RAM_WIDTH),
+        fit_width(&packages, packages_width),
+        storage = PROFILE_STORAGE_WIDTH,
+        ram = PROFILE_RAM_WIDTH,
+    )));
+    Line::from(spans)
+}
+
+fn generic_profile_row() -> profiles::ProfileRow<i64> {
+    profiles::ProfileRow {
+        name: profiles::GENERIC_NAME.to_string(),
+        language: None,
+        min: None,
+        recommended: None,
     }
 }
 
 fn draw_profile_select(frame: &mut Frame, app: &App, area: Rect) {
-    let rows = Layout::vertical([Constraint::Length(3), Constraint::Min(1)]).split(area);
+    let rows = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Length(1),
+        Constraint::Min(1),
+    ])
+    .split(area);
     frame.render_widget(
         Paragraph::new(vec![
             heading("Step 1/15 - Profile"),
             Line::from(Span::styled(
-                "Pick the defaults this VM starts from; the wizard is pre-filled from it.",
+                "Pick the defaults this VM starts from; Left/Right switches a preset's variant.",
                 dim(),
             )),
             Line::from(""),
@@ -919,16 +1047,22 @@ fn draw_profile_select(frame: &mut Frame, app: &App, area: Rect) {
         rows[0],
     );
 
-    let mut items = vec![ListItem::new(format!(
-        "{:<24} {}",
-        profiles::GENERIC_NAME,
-        profile_summary(app, None)
+    let content_width = area.width.saturating_sub(2) as usize;
+    frame.render_widget(Paragraph::new(profile_table_header(content_width)), rows[1]);
+
+    let generic = generic_profile_row();
+    let mut items = vec![ListItem::new(profile_row_line(
+        app,
+        &generic,
+        &profiles::GENERIC_NAME,
+        content_width,
     ))];
-    for profile in &app.profiles {
-        items.push(ListItem::new(format!(
-            "{:<24} {}",
-            profile.name,
-            profile_summary(app, Some(profile.id))
+    for row in app.profile_rows() {
+        items.push(ListItem::new(profile_row_line(
+            app,
+            &row,
+            &row.name,
+            content_width,
         )));
     }
     let list = List::new(items)
@@ -940,12 +1074,13 @@ fn draw_profile_select(frame: &mut Frame, app: &App, area: Rect) {
         )
         .highlight_symbol("> ");
     let mut state = ListState::default().with_selected(Some(app.profile_select_index));
-    frame.render_stateful_widget(list, rows[1], &mut state);
+    frame.render_stateful_widget(list, rows[2], &mut state);
 }
 
 fn draw_profiles(frame: &mut Frame, app: &App, area: Rect) {
     let rows = Layout::vertical([
         Constraint::Length(3),
+        Constraint::Length(1),
         Constraint::Min(1),
         Constraint::Length(if app.confirm_profile_remove.is_some() {
             3
@@ -968,12 +1103,23 @@ fn draw_profiles(frame: &mut Frame, app: &App, area: Rect) {
         rows[0],
     );
 
-    let mut items = vec![ListItem::new(Line::from(vec![
-        Span::styled(profiles::GENERIC_NAME, bold()),
-        Span::styled("  (the plain defaults)", dim()),
-    ]))];
-    for profile in &app.profiles {
-        items.push(ListItem::new(profile.name.clone()));
+    let content_width = area.width.saturating_sub(2) as usize;
+    frame.render_widget(Paragraph::new(profile_table_header(content_width)), rows[1]);
+
+    let generic = generic_profile_row();
+    let mut items = vec![ListItem::new(profile_row_line(
+        app,
+        &generic,
+        &profiles::GENERIC_NAME,
+        content_width,
+    ))];
+    for row in app.profile_rows() {
+        items.push(ListItem::new(profile_row_line(
+            app,
+            &row,
+            &row.name,
+            content_width,
+        )));
     }
     items.push(ListItem::new(Line::from(Span::styled(
         "+ New profile",
@@ -991,7 +1137,7 @@ fn draw_profiles(frame: &mut Frame, app: &App, area: Rect) {
         .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
         .highlight_symbol("> ");
     let mut state = ListState::default().with_selected(Some(app.profile_index));
-    frame.render_stateful_widget(list, rows[1], &mut state);
+    frame.render_stateful_widget(list, rows[2], &mut state);
 
     if let Some(id) = app.confirm_profile_remove {
         let name = app.profile_name(id).unwrap_or_default();
@@ -1008,7 +1154,7 @@ fn draw_profiles(frame: &mut Frame, app: &App, area: Rect) {
                     Span::raw(" keep"),
                 ]),
             ]),
-            rows[2],
+            rows[3],
         );
     }
 
@@ -1020,7 +1166,7 @@ fn draw_profiles(frame: &mut Frame, app: &App, area: Rect) {
         )));
     }
     push_error(&mut status, app);
-    frame.render_widget(Paragraph::new(status).wrap(Wrap { trim: false }), rows[3]);
+    frame.render_widget(Paragraph::new(status).wrap(Wrap { trim: false }), rows[4]);
 }
 
 fn draw_profile_name(frame: &mut Frame, app: &App, area: Rect) {
@@ -3408,7 +3554,12 @@ mod tests {
         }];
         let text = render(&mut app);
         assert!(text.contains("Generic Default"));
-        assert!(text.contains("Rust (min)"));
+        assert!(text.contains("Name"));
+        assert!(text.contains("Profile"));
+        assert!(text.contains("Storage"));
+        assert!(text.contains("Packages"));
+        assert!(text.contains("Rust"));
+        assert!(text.contains("min"));
         assert!(text.contains("New profile"));
         assert!(text.contains("Restore language presets"));
 
@@ -3431,6 +3582,77 @@ mod tests {
         let text = render(&mut app);
         assert!(text.contains("already exists"));
         assert!(text.contains("Rust v2"));
+    }
+
+    #[test]
+    fn profile_picker_renders_table_with_recommended_defaults() {
+        let mut temp = crate::app::testing::temp_app("ui-profile-table");
+        let app = &mut temp.app;
+        {
+            let registry = app.registry.as_ref().unwrap();
+            registry.set_setting("default_user", "sibox").unwrap();
+        }
+        app.ensure_presets();
+        app.stats_mode = profiles::Variant::Recommended;
+        app.system_ram_gib = Some(64);
+        app.free_disk_gib = Some(200);
+        app.profile_variants.clear();
+        app.profile_select_index = 0;
+        app.step = Step::ProfileSelect;
+        let text = render(app);
+        assert!(text.contains("Name"));
+        assert!(text.contains("Profile"));
+        assert!(text.contains("Storage"));
+        assert!(text.contains("RAM"));
+        assert!(text.contains("Packages"));
+        assert!(text.contains("Rust"));
+        assert!(text.contains("30 GiB"));
+        assert!(text.contains("8 GiB"));
+        assert!(text.contains("rustup"));
+        assert!(text.contains("recommended"));
+        assert!(text.contains('‹'));
+        assert!(!text.contains("Rust (min)"));
+        assert!(!text.contains("Rust (recommended)"));
+    }
+
+    #[test]
+    fn active_profile_variant_uses_theme_text_and_highlights_with_underline() {
+        let current = theme::theme();
+        let active = active_variant_style();
+        assert_eq!(active.fg, Some(current.text));
+        assert_eq!(active.bg, Some(current.muted));
+        assert!(active.add_modifier.contains(Modifier::BOLD));
+        assert!(active.add_modifier.contains(Modifier::UNDERLINED));
+
+        let normal = normal_variant_style();
+        assert_eq!(normal.fg, Some(current.text));
+        assert_eq!(normal.bg, None);
+        assert_eq!(normal.add_modifier, Modifier::empty());
+
+        // the inactive side uses normal theme text; only the active side is highlighted
+        let mut temp = crate::app::testing::temp_app("ui-variant-spans");
+        let app = &mut temp.app;
+        app.stats_mode = profiles::Variant::Recommended;
+        let row = profiles::ProfileRow {
+            name: "Rust".into(),
+            language: Some("Rust"),
+            min: Some(1),
+            recommended: Some(2),
+        };
+        let spans = profile_variant_spans(app, &row);
+        assert_eq!(spans[1].content.as_ref(), "min");
+        assert_eq!(spans[1].style, normal_variant_style());
+        assert_eq!(spans[3].content.as_ref(), "recommended");
+        assert_eq!(spans[3].style, active_variant_style());
+
+        let single = profiles::ProfileRow {
+            name: "Go".into(),
+            language: Some("Go"),
+            min: Some(3),
+            recommended: None,
+        };
+        let spans = profile_variant_spans(app, &single);
+        assert_eq!(spans[0].style, normal_variant_style());
     }
 
     #[test]

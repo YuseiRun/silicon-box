@@ -129,11 +129,7 @@ impl App {
 
     /// Value of a default key for the running New VM wizard.
     pub(super) fn profile_value(&self, key: &str) -> Option<String> {
-        let registry = self.registry.as_ref()?;
-        match self.wizard_profile {
-            Some(id) => registry.profile_setting(id, key),
-            None => registry.setting(key),
-        }
+        self.profile_setting_for(self.wizard_profile, key)
     }
 
     /// Re-fill the wizard fields from the profile chosen for this VM.
@@ -190,33 +186,33 @@ impl App {
         }
     }
 
-    /// Disk and RAM the wizard starts with: the chosen profile's values,
-    /// swapped to the min/recommended variant picked in Settings when the
-    /// profile is a language preset. A recommended value is never above
-    /// half the host RAM; a min above it is kept (it is the requirement)
-    /// and confirmed on the RAM screen.
-    pub(super) fn wizard_stats(&self) -> (String, String) {
-        let mut disk = self
-            .profile_value("default_disk")
-            .unwrap_or_else(|| INITIAL_DISK.to_string());
-        let mut ram = self
-            .profile_value("default_ram")
-            .unwrap_or_else(|| INITIAL_RAM.to_string());
-        if let Some((language, variant)) = self
+    /// Built-in preset behind the selected profile, when it is a language
+    /// preset pair member.
+    fn selected_preset(&self) -> Option<&'static profiles::Preset> {
+        let (language, variant) = self
             .wizard_profile
             .and_then(|id| self.profile_name(id))
-            .and_then(|name| profiles::preset_variant(&name))
-        {
-            if variant != self.stats_mode {
-                if let Some((other_disk, other_ram)) =
-                    self.counterpart_stats(language, self.stats_mode)
-                {
-                    disk = other_disk;
-                    ram = other_ram;
-                }
-            }
-        }
-        if self.stats_mode == profiles::Variant::Recommended {
+            .and_then(|name| profiles::preset_variant(&name))?;
+        profiles::preset_stats(language, variant)
+    }
+
+    /// Disk and RAM the wizard starts with: the chosen profile's own values,
+    /// falling back to the built-in preset stats. A recommended value is
+    /// never above half the host RAM; a min above it is kept (it is the
+    /// requirement) and confirmed on the RAM screen.
+    pub(super) fn wizard_stats(&self) -> (String, String) {
+        let preset = self.selected_preset();
+        let disk = self.profile_value("default_disk").unwrap_or_else(|| {
+            preset
+                .map(|p| p.disk.to_string())
+                .unwrap_or_else(|| INITIAL_DISK.to_string())
+        });
+        let mut ram = self.profile_value("default_ram").unwrap_or_else(|| {
+            preset
+                .map(|p| p.ram.to_string())
+                .unwrap_or_else(|| INITIAL_RAM.to_string())
+        });
+        if preset.is_some_and(|p| p.variant == profiles::Variant::Recommended) {
             if let Some(half) = self.half_ram() {
                 if self.selected_min_ram().unwrap_or(0) <= half {
                     if let Ok(gib) = ram.parse::<u64>() {
@@ -226,36 +222,6 @@ impl App {
             }
         }
         (disk, ram)
-    }
-
-    /// Disk/RAM saved in the counterpart preset profile, falling back to
-    /// the built-in table.
-    pub(super) fn counterpart_stats(
-        &self,
-        language: &str,
-        variant: profiles::Variant,
-    ) -> Option<(String, String)> {
-        let preset = profiles::preset_stats(language, variant)?;
-        let saved = self
-            .profiles
-            .iter()
-            .find(|profile| {
-                profile
-                    .name
-                    .eq_ignore_ascii_case(&profiles::preset_name(language, variant))
-            })
-            .and_then(|profile| {
-                let registry = self.registry.as_ref()?;
-                Some((
-                    registry.profile_setting(profile.id, "default_disk"),
-                    registry.profile_setting(profile.id, "default_ram"),
-                ))
-            });
-        let (saved_disk, saved_ram) = saved.unwrap_or((None, None));
-        Some((
-            saved_disk.unwrap_or_else(|| preset.disk.to_string()),
-            saved_ram.unwrap_or_else(|| preset.ram.to_string()),
-        ))
     }
 
     /// Minimum RAM (GiB) the selected profile is designed for.
@@ -316,6 +282,7 @@ impl App {
     pub(super) fn start_new_vm(&mut self) {
         self.error = None;
         self.refresh_free_disk();
+        self.profile_variants.clear();
         if self.profiles.is_empty() {
             self.wizard_profile = None;
             self.apply_profile_to_wizard();
@@ -323,19 +290,24 @@ impl App {
             self.step = Step::DiskSize;
             return;
         }
+        let rows = self.profile_rows();
         self.profile_select_index = self
             .last_profile
-            .and_then(|id| self.profiles.iter().position(|profile| profile.id == id))
-            .map(|index| index + 1)
+            .and_then(|id| {
+                rows.iter()
+                    .position(|row| row.contains(id))
+                    .map(|index| index + 1)
+            })
             .unwrap_or(0);
         self.step = Step::ProfileSelect;
     }
 
     pub(super) fn choose_profile(&mut self, index: usize) {
+        let rows = self.profile_rows();
         self.wizard_profile = if index == 0 {
             None
         } else {
-            self.profiles.get(index - 1).map(|profile| profile.id)
+            rows.get(index - 1).and_then(|row| self.profile_row_id(row))
         };
         if let Some(registry) = &self.registry {
             match self.wizard_profile {
@@ -1116,7 +1088,7 @@ mod tests {
     }
 
     #[test]
-    fn preset_stats_swap_between_min_and_recommended() {
+    fn preset_stats_use_the_selected_profile() {
         let mut temp = wizard_app("wizard-presets");
         let app = &mut temp.app;
         let registry = app.registry.as_ref().unwrap();
@@ -1129,7 +1101,7 @@ mod tests {
         registry
             .set_profile_setting(id, "default_ram", min.ram)
             .unwrap();
-        // the counterpart preset has saved values of its own
+        // the recommended partner has saved values of its own
         let rec_id = registry.add_profile(&rec.name()).unwrap();
         registry
             .set_profile_setting(rec_id, "default_disk", "99")
@@ -1138,20 +1110,19 @@ mod tests {
             .set_profile_setting(rec_id, "default_ram", "9")
             .unwrap();
         app.profiles = registry.profiles().unwrap();
-        app.wizard_profile = Some(id);
 
-        app.stats_mode = profiles::Variant::Min;
+        app.wizard_profile = Some(id);
+        app.stats_mode = profiles::Variant::Recommended;
         let (disk, ram) = app.wizard_stats();
         assert_eq!((disk.as_str(), ram.as_str()), (min.disk, min.ram));
 
-        // switching mode swaps to the counterpart's saved values
-        app.stats_mode = profiles::Variant::Recommended;
+        app.wizard_profile = Some(rec_id);
+        app.stats_mode = profiles::Variant::Min;
         let (disk, ram) = app.wizard_stats();
         assert_eq!((disk.as_str(), ram.as_str()), ("99", "9"));
 
-        // without saved values the built-in table is used
-        registry.remove_profile(rec_id).unwrap();
-        app.profiles = registry.profiles().unwrap();
+        // without saved values the selected variant's built-in stats are used
+        registry.clear_profile_settings(rec_id).unwrap();
         let (disk, ram) = app.wizard_stats();
         assert_eq!((disk.as_str(), ram.as_str()), (rec.disk, rec.ram));
 

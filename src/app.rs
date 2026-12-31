@@ -111,6 +111,8 @@ pub struct App {
     pub profile_index: usize,
     /// cursor in the Profile step of the New VM wizard (0 = Generic Default)
     pub profile_select_index: usize,
+    /// variant shown for each language pair in the profile lists
+    pub profile_variants: std::collections::BTreeMap<String, profiles::Variant>,
     pub profile_name_input: String,
     pub profile_seed: ProfileSeed,
     pub profile_conflict: Option<ProfileConflict>,
@@ -331,6 +333,7 @@ impl App {
             profiles,
             profile_index: 0,
             profile_select_index: 0,
+            profile_variants: std::collections::BTreeMap::new(),
             profile_name_input: String::new(),
             profile_seed: ProfileSeed::Generic,
             profile_conflict: None,
@@ -804,7 +807,7 @@ mod tests {
     }
 
     #[test]
-    fn preset_choices_follow_the_stats_toggle() {
+    fn preset_choices_use_their_own_stats() {
         let (registry, path) = temp_registry("stats-toggle");
         registry.set_setting("default_user", "sibox").unwrap();
         restore_presets(&registry);
@@ -813,39 +816,46 @@ mod tests {
         app.start_new_vm();
         app.free_disk_gib = Some(64);
 
-        // default is min: even the recommended profile pre-fills min stats
-        let recommended = app
+        let min_id = app
             .profiles
             .iter()
-            .position(|profile| profile.name == "Rust (recommended)")
+            .find(|profile| profile.name == "Rust (min)")
             .unwrap()
-            + 1;
-        app.choose_profile(recommended);
-        assert_eq!(app.disk_input, "10");
-        assert_eq!(app.memory_input, "4");
+            .id;
+        let rec_id = app
+            .profiles
+            .iter()
+            .find(|profile| profile.name == "Rust (recommended)")
+            .unwrap()
+            .id;
+        let rows = app.profile_rows();
+        let min_row = rows.iter().position(|row| row.contains(min_id)).unwrap() + 1;
+        let rec_row = rows.iter().position(|row| row.contains(rec_id)).unwrap() + 1;
 
-        // recommended: the min profile pre-fills the recommended stats
-        app.stats_mode = profiles::Variant::Recommended;
-        let min = app
-            .profiles
-            .iter()
-            .position(|profile| profile.name == "Rust (min)")
-            .unwrap()
-            + 1;
-        app.choose_profile(min);
+        // the active row variant wins, regardless of the Profile stats default
+        app.stats_mode = profiles::Variant::Min;
+        app.profile_variants
+            .insert("Rust".into(), profiles::Variant::Recommended);
+        app.choose_profile(rec_row);
         assert_eq!(app.disk_input, "30");
         assert_eq!(app.memory_input, "8");
 
-        // edits to the counterpart profile are respected
-        app.stats_mode = profiles::Variant::Min;
-        let min_id = app.profiles[min - 1].id;
+        app.stats_mode = profiles::Variant::Recommended;
+        app.profile_variants
+            .insert("Rust".into(), profiles::Variant::Min);
+        app.choose_profile(min_row);
+        assert_eq!(app.disk_input, "10");
+        assert_eq!(app.memory_input, "4");
+
+        // edits to the selected profile are respected
         app.registry
             .as_ref()
             .unwrap()
             .set_profile_setting(min_id, "default_ram", "6")
             .unwrap();
-        app.choose_profile(recommended);
+        app.choose_profile(min_row);
         assert_eq!(app.memory_input, "6");
+        assert_eq!(app.disk_input, "10");
         drop(app);
         std::fs::remove_file(&path).unwrap();
     }
@@ -857,29 +867,34 @@ mod tests {
         restore_presets(&registry);
         let mut app = App::with_registry(vec![], Some(registry));
         app.system_ram_gib = Some(12); // half = 6
-        app.stats_mode = profiles::Variant::Recommended;
         app.start_new_vm();
         app.free_disk_gib = Some(64);
-        let recommended = app
+        let min_id = app
             .profiles
             .iter()
-            .position(|profile| profile.name == "Rust (recommended)")
+            .find(|profile| profile.name == "Rust (min)")
             .unwrap()
-            + 1;
-        app.choose_profile(recommended);
+            .id;
+        let rec_id = app
+            .profiles
+            .iter()
+            .find(|profile| profile.name == "Rust (recommended)")
+            .unwrap()
+            .id;
+        let rows = app.profile_rows();
+        let min_row = rows.iter().position(|row| row.contains(min_id)).unwrap() + 1;
+        let rec_row = rows.iter().position(|row| row.contains(rec_id)).unwrap() + 1;
+        app.profile_variants
+            .insert("Rust".into(), profiles::Variant::Recommended);
+        app.choose_profile(rec_row);
         assert_eq!(app.memory_input, "6");
         assert_eq!(app.disk_input, "30");
 
         // the min is kept when even it is above half: it is the requirement
         app.system_ram_gib = Some(6); // half = 3
-        app.stats_mode = profiles::Variant::Min;
-        let min = app
-            .profiles
-            .iter()
-            .position(|profile| profile.name == "Rust (min)")
-            .unwrap()
-            + 1;
-        app.choose_profile(min);
+        app.profile_variants
+            .insert("Rust".into(), profiles::Variant::Min);
+        app.choose_profile(min_row);
         assert_eq!(app.memory_input, "4");
         drop(app);
         std::fs::remove_file(&path).unwrap();

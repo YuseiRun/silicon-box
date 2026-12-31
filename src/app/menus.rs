@@ -12,6 +12,7 @@ impl App {
 
     pub(super) fn toggle_stats_mode(&mut self) {
         self.stats_mode = self.stats_mode.toggled();
+        self.profile_variants.clear();
         if let Some(registry) = &self.registry {
             let _ = registry.set_setting("stats_mode", self.stats_mode.label());
         }
@@ -108,6 +109,7 @@ impl App {
             KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Char('l') => match self.settings_index {
                 0 => {
                     self.refresh_profiles();
+                    self.profile_variants.clear();
                     self.profile_index = 0;
                     self.confirm_profile_remove = None;
                     self.profile_conflict = None;

@@ -1,6 +1,6 @@
 <img src="assets/silicon-box.gif" alt="silicon-box demo" height="48">
 
-# silicon-box
+# Silicon Box
 
 A small [ratatui](https://ratatui.rs) TUI that builds and manages QEMU VMs
 for running AI coding agents.
@@ -135,13 +135,15 @@ list.
   from (Generic Default, an existing profile or Empty).
 - A name that already exists asks to either **overwrite** it or save as
   the next version (`rust v2`, `rust v3`, ...).
-- `d` deletes a profile (Generic Default cannot be deleted).
+- `d` deletes the active profile variant (Generic Default cannot be deleted).
 - The first run seeds language presets for the top-10 languages (Python,
   JavaScript/TypeScript, Java, C/C++, C#, Go, Rust, PHP, Ruby, Kotlin),
   each as `(min)` and `(recommended)`; `Restore language presets` brings
-  back any that were deleted. The **Profile stats** setting picks which
-  of the two the wizard uses when a preset is selected: it swaps to the
-  counterpart profile (or the built-in stats if it was deleted).
+  back any that were deleted. The lists show one row per language with
+  **Name**, **Profile**, **Storage**, **RAM** and **Packages** columns;
+  `Left`/`Right` switches the row between its `min` and `recommended`
+  variant and the stats follow that choice. The **Profile stats** setting
+  picks which variant each pair starts on.
 
 Profiles only affect **new** VMs: the wizard starts by asking which one
 to pre-fill from.
@@ -177,7 +179,9 @@ you to ask AI to do it at that path.
 ## New VM wizard
 
 1. **Profile** - Generic Default or a saved profile; the wizard is
-   pre-filled from it (the last used one is pre-selected)
+   pre-filled from it (the last used language row is pre-selected).
+   Preset rows start on the **Profile stats** variant and `Left`/`Right`
+   switches between `min` and `recommended` before `Enter`.
 2. **Disk size** (GiB, at least 6) - the suggested size is capped at half
    of the free space (keeping 1 GiB for the host); going above that asks
    first, a size larger than the free space is refused, and with less than

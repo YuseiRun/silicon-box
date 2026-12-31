@@ -98,6 +98,67 @@ impl App {
             .map(|profile| profile.name.clone())
     }
 
+    /// Profiles grouped into rows: preset pairs share one row per language.
+    pub fn profile_rows(&self) -> Vec<profiles::ProfileRow<i64>> {
+        let entries: Vec<(i64, String)> = self
+            .profiles
+            .iter()
+            .map(|profile| (profile.id, profile.name.clone()))
+            .collect();
+        profiles::group_profiles(&entries)
+    }
+
+    /// Variant currently shown for a preset row; defaults to the Profile
+    /// stats setting and falls back to whichever member still exists.
+    pub fn profile_row_variant(
+        &self,
+        row: &profiles::ProfileRow<i64>,
+    ) -> Option<profiles::Variant> {
+        let language = row.language?;
+        let wanted = self
+            .profile_variants
+            .get(language)
+            .copied()
+            .unwrap_or(self.stats_mode);
+        if row.member(wanted).is_some() {
+            Some(wanted)
+        } else {
+            let other = wanted.toggled();
+            row.member(other).map(|_| other)
+        }
+    }
+
+    /// Registry profile id represented by a row in its current variant.
+    pub fn profile_row_id(&self, row: &profiles::ProfileRow<i64>) -> Option<i64> {
+        if !row.is_pair() {
+            return row.min;
+        }
+        self.profile_row_variant(row)
+            .and_then(|variant| row.member(variant))
+    }
+
+    /// Value of a default key in a profile scope (`None` = Generic Default).
+    pub fn profile_setting_for(&self, profile: Option<i64>, key: &str) -> Option<String> {
+        let registry = self.registry.as_ref()?;
+        match profile {
+            Some(id) => registry.profile_setting(id, key),
+            None => registry.setting(key),
+        }
+    }
+
+    /// Switch a paired row to its other variant, when both members exist.
+    pub(super) fn toggle_profile_row(&mut self, row: &profiles::ProfileRow<i64>) {
+        let Some(language) = row.language else {
+            return;
+        };
+        if !row.has_both() {
+            return;
+        }
+        let current = self.profile_row_variant(row).unwrap_or(self.stats_mode);
+        self.profile_variants
+            .insert(language.to_string(), current.toggled());
+    }
+
     pub(super) fn refresh_profiles(&mut self) {
         self.profiles = self
             .registry
@@ -108,7 +169,7 @@ impl App {
         if self.profile_index >= menu_len {
             self.profile_index = menu_len - 1;
         }
-        if self.profile_select_index >= self.profiles.len() + 1 {
+        if self.profile_select_index > self.profile_rows().len() {
             self.profile_select_index = 0;
         }
         let ids: Vec<i64> = self.profiles.iter().map(|profile| profile.id).collect();
@@ -123,9 +184,10 @@ impl App {
         }
     }
 
-    /// Generic Default, every profile, then New profile, Restore presets and Back.
+    /// Generic Default, one row per profile/language, then New profile,
+    /// Restore presets and Back.
     pub(super) fn profiles_menu_len(&self) -> usize {
-        self.profiles.len() + 4
+        self.profile_rows().len() + 4
     }
 
     /// Add the language presets the first time the app runs.
@@ -193,7 +255,8 @@ impl App {
         self.defaults_profile = if index == 0 {
             None
         } else {
-            self.profiles.get(index - 1).map(|profile| profile.id)
+            let rows = self.profile_rows();
+            rows.get(index - 1).and_then(|row| self.profile_row_id(row))
         };
         self.defaults_index = 0;
         self.error = None;
@@ -384,15 +447,29 @@ impl App {
     pub(super) fn key_profiles(&mut self, key: KeyEvent) {
         let code = key.code;
         {
-            let menu_len = self.profiles_menu_len();
-            let new_index = self.profiles.len() + 1;
-            let restore_index = self.profiles.len() + 2;
+            let rows = self.profile_rows();
+            let row_count = rows.len();
+            let menu_len = row_count + 4;
+            let new_index = row_count + 1;
+            let restore_index = row_count + 2;
+            let selected_row = self
+                .profile_index
+                .checked_sub(1)
+                .and_then(|index| rows.get(index))
+                .cloned();
             match code {
                 KeyCode::Up | KeyCode::Char('k') => {
                     self.profile_index = (self.profile_index + menu_len - 1) % menu_len;
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
                     self.profile_index = (self.profile_index + 1) % menu_len;
+                }
+                KeyCode::Left | KeyCode::Right
+                    if selected_row.is_some() && self.confirm_profile_remove.is_none() =>
+                {
+                    if let Some(row) = &selected_row {
+                        self.toggle_profile_row(row);
+                    }
                 }
                 KeyCode::Char('g') => self.profile_index = 0,
                 KeyCode::Char('G') => self.profile_index = menu_len - 1,
@@ -412,9 +489,11 @@ impl App {
                 {
                     self.confirm_profile_remove = None;
                 }
-                KeyCode::Char('d') | KeyCode::Char('D') if self.profile_index > 0 => {
-                    if let Some(profile) = self.profiles.get(self.profile_index - 1) {
-                        self.confirm_profile_remove = Some(profile.id);
+                KeyCode::Char('d') | KeyCode::Char('D') if selected_row.is_some() => {
+                    if let Some(row) = &selected_row {
+                        if let Some(id) = self.profile_row_id(row) {
+                            self.confirm_profile_remove = Some(id);
+                        }
                     }
                 }
                 KeyCode::Char('n') | KeyCode::Char('N')
@@ -424,16 +503,17 @@ impl App {
                     self.profile_seed = if self.profile_index == 0 {
                         ProfileSeed::Generic
                     } else {
-                        self.profiles
-                            .get(self.profile_index - 1)
-                            .map(|profile| ProfileSeed::Profile(profile.id))
+                        selected_row
+                            .as_ref()
+                            .and_then(|row| self.profile_row_id(row))
+                            .map(ProfileSeed::Profile)
                             .unwrap_or(ProfileSeed::Generic)
                     };
                     self.error = None;
                     self.step = Step::ProfileName;
                 }
                 KeyCode::Enter | KeyCode::Char('l') => {
-                    if self.profile_index == 0 || self.profile_index <= self.profiles.len() {
+                    if self.profile_index == 0 || self.profile_index <= row_count {
                         self.open_profile_defaults(self.profile_index);
                     } else if self.profile_index == new_index {
                         self.profile_name_input.clear();
@@ -454,13 +534,24 @@ impl App {
     pub(super) fn key_profile_select(&mut self, key: KeyEvent) {
         let code = key.code;
         {
-            let total = self.profiles.len() + 1;
+            let rows = self.profile_rows();
+            let total = rows.len() + 1;
+            let selected_row = self
+                .profile_select_index
+                .checked_sub(1)
+                .and_then(|index| rows.get(index))
+                .cloned();
             match code {
                 KeyCode::Up | KeyCode::Char('k') => {
                     self.profile_select_index = (self.profile_select_index + total - 1) % total;
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
                     self.profile_select_index = (self.profile_select_index + 1) % total;
+                }
+                KeyCode::Left | KeyCode::Right if selected_row.is_some() => {
+                    if let Some(row) = &selected_row {
+                        self.toggle_profile_row(row);
+                    }
                 }
                 KeyCode::Char('g') => self.profile_select_index = 0,
                 KeyCode::Char('G') => self.profile_select_index = total - 1,
@@ -930,7 +1021,8 @@ mod tests {
         // delete asks first (the list now also holds the restored presets)
         let rust = app.profiles.iter().find(|p| p.name == "Rust").unwrap().id;
         app.step = Step::Profiles;
-        app.profile_index = app.profiles.iter().position(|p| p.id == rust).unwrap() + 1;
+        let rows = app.profile_rows();
+        app.profile_index = rows.iter().position(|row| row.contains(rust)).unwrap() + 1;
         press(app, KeyCode::Char('d'));
         assert_eq!(app.confirm_profile_remove, Some(rust));
         press(app, KeyCode::Char('n'));
@@ -990,6 +1082,144 @@ mod tests {
         app.step = Step::ProfileSelect;
         press(app, KeyCode::Esc);
         assert_eq!(app.step, Step::Start);
+    }
+
+    #[test]
+    fn profile_pairs_toggle_variant_with_left_right() {
+        let mut temp = temp_app("profile-pair-toggle");
+        let app = &mut temp.app;
+        {
+            let registry = app.registry.as_ref().unwrap();
+            registry.set_setting("default_user", "sibox").unwrap();
+            restore_presets(registry);
+        }
+        app.refresh_profiles();
+        app.system_ram_gib = Some(64);
+        app.stats_mode = profiles::Variant::Recommended;
+        app.start_new_vm();
+        app.free_disk_gib = Some(64);
+
+        let min_id = app
+            .profiles
+            .iter()
+            .find(|profile| profile.name == "Rust (min)")
+            .unwrap()
+            .id;
+        let rec_id = app
+            .profiles
+            .iter()
+            .find(|profile| profile.name == "Rust (recommended)")
+            .unwrap()
+            .id;
+        let rows = app.profile_rows();
+        let rust_index = rows
+            .iter()
+            .position(|row| row.language == Some("Rust"))
+            .unwrap()
+            + 1;
+        app.profile_select_index = rust_index;
+        assert_eq!(app.step, Step::ProfileSelect);
+        assert_eq!(
+            app.profile_row_variant(&rows[rust_index - 1]),
+            Some(profiles::Variant::Recommended)
+        );
+
+        // left switches only the selected row to min; Enter picks that profile
+        press(app, KeyCode::Left);
+        assert_eq!(app.profile_select_index, rust_index);
+        assert_eq!(
+            app.profile_row_variant(&rows[rust_index - 1]),
+            Some(profiles::Variant::Min)
+        );
+        press(app, KeyCode::Enter);
+        assert_eq!(app.wizard_profile, Some(min_id));
+        assert_eq!(app.disk_input, "10");
+        assert_eq!(app.memory_input, "4");
+
+        // the next wizard starts from the Profile stats setting again
+        app.step = Step::Start;
+        app.start_new_vm();
+        app.free_disk_gib = Some(64);
+        assert_eq!(app.step, Step::ProfileSelect);
+        assert_eq!(app.profile_select_index, rust_index);
+        assert_eq!(
+            app.profile_row_variant(&rows[rust_index - 1]),
+            Some(profiles::Variant::Recommended)
+        );
+        press(app, KeyCode::Enter);
+        assert_eq!(app.wizard_profile, Some(rec_id));
+        assert_eq!(app.disk_input, "30");
+        assert_eq!(app.memory_input, "8");
+    }
+
+    #[test]
+    fn profile_pairs_toggle_in_management_and_edit_the_active_variant() {
+        let mut temp = temp_app("profile-pair-manage");
+        let app = &mut temp.app;
+        {
+            let registry = app.registry.as_ref().unwrap();
+            restore_presets(registry);
+        }
+        app.refresh_profiles();
+        app.profile_variants.clear();
+        app.stats_mode = profiles::Variant::Recommended;
+        app.step = Step::Profiles;
+
+        let min_id = app
+            .profiles
+            .iter()
+            .find(|profile| profile.name == "Go (min)")
+            .unwrap()
+            .id;
+        let rec_id = app
+            .profiles
+            .iter()
+            .find(|profile| profile.name == "Go (recommended)")
+            .unwrap()
+            .id;
+        let rows = app.profile_rows();
+        let row_index = rows
+            .iter()
+            .position(|row| row.language == Some("Go"))
+            .unwrap()
+            + 1;
+        app.profile_index = row_index;
+
+        // toggling stays on the same row
+        press(app, KeyCode::Left);
+        assert_eq!(app.profile_index, row_index);
+        assert_eq!(
+            app.profile_row_variant(&rows[row_index - 1]),
+            Some(profiles::Variant::Min)
+        );
+        press(app, KeyCode::Enter);
+        assert_eq!(app.step, Step::Defaults);
+        assert_eq!(app.defaults_profile, Some(min_id));
+
+        // deleting removes only the currently shown variant
+        app.step = Step::Profiles;
+        app.profile_index = row_index;
+        press(app, KeyCode::Right);
+        press(app, KeyCode::Char('d'));
+        assert_eq!(app.confirm_profile_remove, Some(rec_id));
+        press(app, KeyCode::Char('y'));
+        assert!(!app.profiles.iter().any(|profile| profile.id == rec_id));
+        assert!(app.profiles.iter().any(|profile| profile.id == min_id));
+
+        // with one member left, left/right no longer changes it
+        let rows = app.profile_rows();
+        let go = rows.iter().find(|row| row.language == Some("Go")).unwrap();
+        assert!(!go.has_both());
+        assert_eq!(app.profile_row_variant(go), Some(profiles::Variant::Min));
+        let index = rows
+            .iter()
+            .position(|row| row.language == Some("Go"))
+            .unwrap()
+            + 1;
+        app.profile_index = index;
+        press(app, KeyCode::Left);
+        press(app, KeyCode::Right);
+        assert_eq!(app.profile_row_variant(go), Some(profiles::Variant::Min));
     }
 
     #[test]

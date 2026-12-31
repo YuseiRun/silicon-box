@@ -48,16 +48,82 @@ pub fn preset_variant(name: &str) -> Option<(&'static str, Variant)> {
         .map(|preset| (preset.language, preset.variant))
 }
 
-/// Name of the preset profile for a language and variant.
-pub fn preset_name(language: &str, variant: Variant) -> String {
-    format!("{language} ({})", variant.label())
-}
-
 /// Built-in stats for a language and variant.
 pub fn preset_stats(language: &str, variant: Variant) -> Option<&'static Preset> {
     PRESETS
         .iter()
         .find(|preset| preset.variant == variant && preset.language.eq_ignore_ascii_case(language))
+}
+
+/// A selectable row in the profile lists. Built-in presets are grouped into
+/// one row per language; custom profiles get a row of their own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileRow<T> {
+    pub name: String,
+    pub language: Option<&'static str>,
+    pub min: Option<T>,
+    pub recommended: Option<T>,
+}
+
+impl<T: Copy + PartialEq> ProfileRow<T> {
+    pub fn is_pair(&self) -> bool {
+        self.language.is_some()
+    }
+
+    pub fn has_both(&self) -> bool {
+        self.min.is_some() && self.recommended.is_some()
+    }
+
+    pub fn member(&self, variant: Variant) -> Option<T> {
+        if !self.is_pair() {
+            return self.min;
+        }
+        match variant {
+            Variant::Min => self.min,
+            Variant::Recommended => self.recommended,
+        }
+    }
+
+    pub fn contains(&self, id: T) -> bool {
+        self.min == Some(id) || self.recommended == Some(id)
+    }
+}
+
+/// Group `(id, name)` profiles into display rows. Pairs are collapsed by
+/// language and keep the position of their first member; other names stay
+/// individual custom rows.
+pub fn group_profiles<T: Copy + PartialEq>(profiles: &[(T, String)]) -> Vec<ProfileRow<T>> {
+    let mut rows: Vec<ProfileRow<T>> = Vec::new();
+    for (id, name) in profiles {
+        if let Some((language, variant)) = preset_variant(name) {
+            if let Some(row) = rows.iter_mut().find(|row| row.language == Some(language)) {
+                match variant {
+                    Variant::Min => row.min = Some(*id),
+                    Variant::Recommended => row.recommended = Some(*id),
+                }
+            } else {
+                let mut row = ProfileRow {
+                    name: language.to_string(),
+                    language: Some(language),
+                    min: None,
+                    recommended: None,
+                };
+                match variant {
+                    Variant::Min => row.min = Some(*id),
+                    Variant::Recommended => row.recommended = Some(*id),
+                }
+                rows.push(row);
+            }
+        } else {
+            rows.push(ProfileRow {
+                name: name.clone(),
+                language: None,
+                min: Some(*id),
+                recommended: None,
+            });
+        }
+    }
+    rows
 }
 
 /// A built-in language preset: one profile per variant.
@@ -224,7 +290,6 @@ mod tests {
         // a plain name is a custom profile, not a preset
         assert_eq!(preset_variant("Rust"), None);
         assert_eq!(preset_variant("my-rust (min)"), None);
-        assert_eq!(preset_name("Go", Variant::Recommended), "Go (recommended)");
         assert_eq!(preset_stats("go", Variant::Min).unwrap().ram, "2");
         assert!(preset_stats("Haskell", Variant::Min).is_none());
     }
@@ -233,6 +298,36 @@ mod tests {
     fn variants_toggle_between_each_other() {
         assert_eq!(Variant::Min.toggled(), Variant::Recommended);
         assert_eq!(Variant::Recommended.toggled(), Variant::Min);
+    }
+
+    #[test]
+    fn profile_rows_group_pairs_and_keep_custom_profiles() {
+        let profiles = vec![
+            (1, "Rust (min)".to_string()),
+            (2, "Rust (recommended)".to_string()),
+            (3, "Custom".to_string()),
+            (4, "Go (recommended)".to_string()),
+            (5, "Rust (min) v2".to_string()),
+        ];
+        let rows = group_profiles(&profiles);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].name, "Rust");
+        assert_eq!(rows[0].language, Some("Rust"));
+        assert_eq!((rows[0].min, rows[0].recommended), (Some(1), Some(2)));
+        assert!(rows[0].has_both());
+        assert!(rows[0].contains(1) && rows[0].contains(2));
+        assert_eq!(rows[0].member(Variant::Recommended), Some(2));
+
+        assert_eq!(rows[1].name, "Custom");
+        assert!(!rows[1].is_pair());
+        assert_eq!(rows[1].member(Variant::Min), Some(3));
+
+        assert_eq!(rows[2].name, "Go");
+        assert_eq!((rows[2].min, rows[2].recommended), (None, Some(4)));
+        assert!(!rows[2].has_both());
+
+        assert_eq!(rows[3].name, "Rust (min) v2");
+        assert!(!rows[3].is_pair());
     }
 
     #[test]

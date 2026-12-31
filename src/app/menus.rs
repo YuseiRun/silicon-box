@@ -125,12 +125,13 @@ impl App {
                     self.notice = None;
                     self.step = Step::Updates;
                 }
-                4 => {
+                4 => self.check_updates_manually(),
+                5 => {
                     self.theme_saved = self.theme_index;
                     self.step = Step::Themes;
                 }
-                5 => self.toggle_vim_mode(),
-                6 => self.toggle_banner(),
+                6 => self.toggle_vim_mode(),
+                7 => self.toggle_banner(),
                 _ => self.step = Step::Start,
             },
             KeyCode::Esc | KeyCode::Char('h') => self.step = Step::Start,
@@ -370,18 +371,18 @@ mod tests {
         press(app, KeyCode::Char('l'));
         assert_eq!(app.cache_prompt_skip, !skip);
 
-        // themes
-        app.settings_index = 4;
+        // themes (index 4 is the app-update check, which opens an overlay)
+        app.settings_index = 5;
         press(app, KeyCode::Enter);
         assert_eq!(app.step, Step::Themes);
 
         // vim mode and banner
         app.step = Step::Settings;
-        app.settings_index = 5;
+        app.settings_index = 6;
         let vim = app.vim_mode;
         press(app, KeyCode::Enter);
         assert_eq!(app.vim_mode, !vim);
-        app.settings_index = 6;
+        app.settings_index = 7;
         let banner = app.banner;
         press(app, KeyCode::Enter);
         assert_eq!(app.banner, !banner);

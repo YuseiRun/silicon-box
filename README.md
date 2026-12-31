@@ -117,7 +117,31 @@ No Python is required.
   download has finished (the old one becomes
   `archlinux-x86_64.iso.old-<date>`); after the next successful appliance
   boot the app asks whether to remove the old ISO - if you keep it, it is
-  never used again and can be deleted by hand.
+  never used again and can be deleted by hand. **Check for app updates**
+  checks GitHub for a newer silicon-box release.
+
+### App updates
+
+On start, silicon-box checks the latest GitHub release in the background.
+If a newer version is available, the start screen asks whether to update;
+`y` downloads it with a progress bar, `n` skips it. You can also run the
+check from **Settings** -> **Check for app updates**.
+
+A download is verified against the release's `.sha256` file before it is
+installed in place, keeping the current install location; the updater
+removes its own temporary files (the install/uninstall scripts are not
+involved). On Linux and macOS the binary is replaced atomically and the
+app asks to restart. Linux full bundles (the QEMU-included tarball) replace
+their bundle folder and roll back if the swap fails. If the install
+location needs root, silicon-box asks for your sudo password before
+installing. On Windows the verified executable is staged next to the
+current one and a small PowerShell helper swaps it in and restarts after
+the app exits; if the folder is not writable, run silicon-box as
+administrator or download the release manually. Releases without a
+matching asset and checksum show a link to the GitHub release instead.
+
+This is separate from the Arch package/ISO **Check for updates** screen:
+the system/ISO updates never update the silicon-box application itself.
 
 ### Set defaults / Profiles
 

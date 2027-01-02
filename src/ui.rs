@@ -111,6 +111,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 Step::UsbAsk => draw_usb_ask(frame, app, cols[0]),
                 Step::UsbSelect => draw_usb_select(frame, app, cols[0]),
                 Step::Account => draw_account(frame, app, cols[0]),
+                Step::SudoCommands => draw_sudo_commands(frame, app, cols[0]),
                 Step::GitAsk => draw_git_ask(frame, app, cols[0]),
                 Step::SshKey => draw_ssh_key(frame, app, cols[0]),
                 Step::GuiAsk => draw_gui_ask(frame, app, cols[0]),
@@ -122,6 +123,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 Step::FileName => draw_filename(frame, app, cols[0]),
                 Step::Nickname => draw_nickname(frame, app, cols[0]),
                 Step::EditNickname => draw_edit_nickname(frame, app, cols[0]),
+                Step::EditSudo => draw_edit_sudo(frame, app, cols[0]),
                 Step::ConnectScript => draw_connect_script(frame, app, cols[0]),
                 Step::Confirm => draw_confirm(frame, app, cols[0]),
                 Step::DeleteVm => draw_delete_vm(frame, app, cols[0]),
@@ -584,11 +586,13 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         Step::ToolAdd => "type a package   Enter: add   h/Esc: back",
         Step::UsbSelect => "j/k: move   Space: toggle   Enter: done   h/Esc: back",
         Step::Account => "Tab/j/k: field   i/Enter: edit   Space: reveal   Esc: normal/back",
+        Step::SudoCommands => "type commands   Enter: next   h/Esc: back   Ctrl-U: clear",
         Step::Packages => "type packages   Enter: check / continue   h/Esc: back",
         Step::CacheAsk => "y/n: answer   d: don't ask again   h/Esc: back",
         Step::FileName => "Enter: accept   h/Esc: back   Ctrl-U: clear",
         Step::Nickname => "type a nickname   Enter: next   h/Esc: back",
         Step::EditNickname => "type a nickname   Enter: save   h/Esc: back",
+        Step::EditSudo => "type commands   Enter: apply   h/Esc: back   Ctrl-U: clear",
         Step::ConnectScript => "j/k: choose   Enter: connect   h/Esc: back",
         Step::Confirm => "Enter: create the VM now   s: only save scripts   h/Esc: back",
         Step::EditMenu => "j/k: choose   Enter: select   h/Esc: back",
@@ -601,6 +605,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             Some(Job::Expand) => "expanding the disk... this takes a few minutes",
             Some(Job::EditNet) => "updating connectivity... this takes a minute",
             Some(Job::EditSsh) => "updating the SSH key... this takes a minute",
+            Some(Job::EditSudo) => "updating sudo commands... this takes a minute",
             Some(Job::Extract) => "extracting files from the VM... this takes a few minutes",
             Some(Job::UpdateIso) => "downloading the new Arch ISO...",
             Some(Job::UpdateRules) => "updating VM rules... this takes a few minutes",
@@ -767,7 +772,7 @@ fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
     ])));
     items.push(ListItem::new(Line::from(vec![
         Span::styled("Update VM rules ", accent().add_modifier(Modifier::BOLD)),
-        Span::raw("harden existing VMs (accounts and firewall)"),
+        Span::raw("harden existing VMs (accounts, sudo and firewall)"),
     ])));
 
     let list = List::new(items)
@@ -1231,7 +1236,7 @@ fn draw_profile_select(frame: &mut Frame, app: &App, area: Rect) {
     .split(area);
     frame.render_widget(
         Paragraph::new(vec![
-            heading("Step 1/15 - Profile"),
+            heading("Step 1/16 - Profile"),
             Line::from(Span::styled(
                 "Pick the defaults this VM starts from; Left/Right switches a preset's variant.",
                 dim(),
@@ -1808,7 +1813,7 @@ fn ram_host_lines(app: &App, show_requirement: bool) -> Vec<Line<'static>> {
 
 fn draw_ram(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 3/15 - RAM"),
+        heading("Step 3/16 - RAM"),
         Line::from(""),
         Line::from("How much RAM should the VM get?"),
         Line::from(""),
@@ -1857,7 +1862,7 @@ fn draw_edit_memory(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_disk_size(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 2/15 - Disk size"),
+        heading("Step 2/16 - Disk size"),
         Line::from(""),
         Line::from("How large should the VM disk be?"),
         Line::from(""),
@@ -1955,7 +1960,7 @@ fn draw_net_list(frame: &mut Frame, app: &App, area: Rect, title: &str) {
 fn draw_network(frame: &mut Frame, app: &App, area: Rect) {
     let rows = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).split(area);
     frame.render_widget(
-        Paragraph::new(vec![heading("Step 4/15 - Network access"), Line::from("")]),
+        Paragraph::new(vec![heading("Step 4/16 - Network access"), Line::from("")]),
         rows[0],
     );
     draw_net_list(frame, app, rows[1], "Network access");
@@ -1999,6 +2004,7 @@ fn draw_edit_menu(frame: &mut Frame, app: &App, area: Rect) {
         ListItem::new("Connect a launch script - use an existing boot script"),
         ListItem::new("Edit extract command - how files are copied out"),
         ListItem::new("Edit SSH key      - create or import an SSH key"),
+        ListItem::new("Edit sudo commands - allowed sudo commands for the VM user"),
         ListItem::new("Back"),
     ];
     let list = List::new(items)
@@ -2015,7 +2021,7 @@ fn draw_edit_menu(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_usb_ask(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 5/15 - USB devices"),
+        heading("Step 5/16 - USB devices"),
         Line::from(""),
         Line::from("Do you need access to specific USB devices?"),
         Line::from(""),
@@ -2210,7 +2216,7 @@ fn draw_account(frame: &mut Frame, app: &mut App, area: Rect) {
     .split(area);
 
     frame.render_widget(
-        Paragraph::new(vec![heading("Step 6/15 - Account"), Line::from("")]),
+        Paragraph::new(vec![heading("Step 6/16 - Account"), Line::from("")]),
         rows[0],
     );
 
@@ -2279,6 +2285,72 @@ fn draw_account(frame: &mut Frame, app: &mut App, area: Rect) {
         Paragraph::new(error_lines).wrap(Wrap { trim: false }),
         rows[3],
     );
+}
+
+fn draw_sudo_commands(frame: &mut Frame, app: &App, area: Rect) {
+    let username = if app.username.value.trim().is_empty() {
+        "the VM user"
+    } else {
+        app.username.value.trim()
+    };
+    let mut lines = vec![
+        heading(&format!("Step 7/16 - sudo commands allowed by {username}")),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Commands this VM user may run with sudo (the user password is still required):",
+            dim(),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  > ", accent()),
+            Span::styled(
+                format!("{}_", app.sudo_commands_input),
+                Style::default()
+                    .fg(theme::theme().input)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Comma-separated. Bare names use /usr/bin/ (default: poweroff, shutdown). Leave empty for no sudo commands.",
+            dim(),
+        )),
+    ];
+    push_error(&mut lines, app);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn draw_edit_sudo(frame: &mut Frame, app: &App, area: Rect) {
+    let username = if app.edit_sudo_user.trim().is_empty() {
+        "the VM user"
+    } else {
+        app.edit_sudo_user.trim()
+    };
+    let mut lines = vec![
+        heading(&format!("Edit sudo commands allowed by {username}")),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Commands this VM user may run with sudo (the user password is still required):",
+            dim(),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  > ", accent()),
+            Span::styled(
+                format!("{}_", app.sudo_commands_input),
+                Style::default()
+                    .fg(theme::theme().input)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Comma-separated. Bare names use /usr/bin/. Leave empty for no sudo commands.",
+            dim(),
+        )),
+    ];
+    push_error(&mut lines, app);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
 
 fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
@@ -2411,7 +2483,7 @@ fn package_line(package: &PackageCheck) -> Line<'static> {
 
 fn draw_git_ask(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 7/15 - Git"),
+        heading("Step 8/16 - Git"),
         Line::from(""),
         Line::from("Do you want to use git in the VM?"),
         Line::from(""),
@@ -2469,7 +2541,7 @@ fn draw_ssh_key(frame: &mut Frame, app: &App, area: Rect) {
     .split(area);
 
     let title = match app.ssh_key_origin {
-        crate::app::SshKeyOrigin::Wizard => "Step 8/15 - SSH key",
+        crate::app::SshKeyOrigin::Wizard => "Step 9/16 - SSH key",
         crate::app::SshKeyOrigin::Edit => "Edit SSH key",
         crate::app::SshKeyOrigin::Defaults => "Default: SSH key",
     };
@@ -2538,7 +2610,7 @@ fn draw_ssh_key(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_gui_ask(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 9/15 - GUI application"),
+        heading("Step 10/16 - GUI application"),
         Line::from(""),
         Line::from("Do you plan on making a GUI application?"),
         Line::from(""),
@@ -2567,7 +2639,7 @@ fn draw_editor_ask(frame: &mut Frame, app: &App, area: Rect) {
     let rows = Layout::vertical([Constraint::Length(3), Constraint::Min(1)]).split(area);
     frame.render_widget(
         Paragraph::new(vec![
-            heading("Step 10/15 - Editor"),
+            heading("Step 11/16 - Editor"),
             Line::from(""),
             Line::from("Which editor should the VM get?"),
         ]),
@@ -2598,7 +2670,7 @@ fn draw_tool_select(frame: &mut Frame, app: &App, area: Rect) {
     .split(area);
     frame.render_widget(
         Paragraph::new(vec![
-            heading("Step 11/15 - AI coding tool"),
+            heading("Step 12/16 - AI coding tool"),
             Line::from(""),
             Line::from(Span::styled(
                 if app.tools_loading {
@@ -2685,7 +2757,7 @@ fn draw_tool_add(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_packages(frame: &mut Frame, app: &App, area: Rect) {
     let lines = vec![
-        heading("Step 12/15 - Packages"),
+        heading("Step 13/16 - Packages"),
         Line::from(""),
         Line::from("Extra packages to install (comma separated, optional):"),
         Line::from(""),
@@ -2710,7 +2782,7 @@ fn draw_packages(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_cache_ask(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 13/15 - Cache cleanup"),
+        heading("Step 14/16 - Cache cleanup"),
         Line::from(""),
         Line::from("Clean up the unused yay/pacman cache to free space?"),
         Line::from(""),
@@ -2739,7 +2811,7 @@ fn draw_cache_ask(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_filename(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 14/15 - Launch script"),
+        heading("Step 15/16 - Launch script"),
         Line::from(""),
         Line::from("Name of the script that will boot the VM:"),
         Line::from(""),
@@ -2775,7 +2847,7 @@ fn draw_filename(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_nickname(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
-        heading("Step 15/15 - Nickname"),
+        heading("Step 16/16 - Nickname"),
         Line::from(""),
         Line::from("Nickname shown in the VM lists:"),
         Line::from(""),
@@ -2955,7 +3027,7 @@ fn draw_update_rules_confirm(frame: &mut Frame, app: &App, area: Rect) {
         heading("Update VM rules"),
         Line::from(""),
         Line::from(format!(
-            "Harden the account and firewall rules of {count} existing VM(s) offline?"
+            "Harden the account, sudo and firewall rules of {count} existing VM(s) offline?"
         )),
         Line::from(""),
         Line::from(Span::styled(
@@ -3321,6 +3393,9 @@ fn draw_done(frame: &mut Frame, app: &App, area: Rect) {
             } else if job == Job::EditSsh {
                 lines.push(Line::from(""));
                 lines.push(recap_line("SSH key", &app.ssh_key.summary()));
+            } else if job == Job::EditSudo {
+                lines.push(Line::from(""));
+                lines.push(recap_line("Sudo commands", &app.sudo_commands_input));
             } else if job == Job::UpdateIso {
                 lines.push(Line::from(""));
                 lines.push(recap_line(
@@ -3341,6 +3416,7 @@ fn draw_done(frame: &mut Frame, app: &App, area: Rect) {
                 Job::Expand => "Expand failed",
                 Job::EditNet => "Connectivity update failed",
                 Job::EditSsh => "SSH key update failed",
+                Job::EditSudo => "Sudo commands update failed",
                 Job::Extract => "Extract failed",
                 Job::Inject => "Inject failed",
                 Job::UpdateIso => "ISO update failed",
@@ -3510,6 +3586,7 @@ mod tests {
             Step::UsbAsk,
             Step::UsbSelect,
             Step::Account,
+            Step::SudoCommands,
             Step::SshKey,
             Step::GuiAsk,
             Step::EditorAsk,
@@ -3532,12 +3609,36 @@ mod tests {
             Step::InjectDest,
             Step::Nickname,
             Step::EditNickname,
+            Step::EditSudo,
         ] {
             let mut app = app_at(step);
             let text = render(&mut app);
             assert!(text.contains("██"), "{step:?} missing logo");
             assert!(text.contains("CONFIGURATION"), "{step:?} missing sidebar");
         }
+    }
+
+    #[test]
+    fn sudo_screens_render_commands_and_username() {
+        let mut app = app_at(Step::SudoCommands);
+        app.username = crate::input::TextInput::new("alice");
+        app.sudo_commands_input = "poweroff, shutdown".into();
+        let text = render(&mut app);
+        assert!(text.contains("Step 7/16 - sudo commands allowed by alice"));
+        assert!(text.contains("poweroff, shutdown_"));
+        assert!(text.contains("password is still required"));
+
+        app.step = Step::EditSudo;
+        app.edit_sudo_user = "bob".into();
+        app.sudo_commands_input = "/usr/bin/poweroff".into();
+        let text = render(&mut app);
+        assert!(text.contains("Edit sudo commands allowed by bob"));
+        assert!(text.contains("/usr/bin/poweroff_"));
+
+        // empty username has a readable fallback
+        app.edit_sudo_user.clear();
+        let text = render(&mut app);
+        assert!(text.contains("Edit sudo commands allowed by the VM user"));
     }
 
     #[test]
@@ -3779,7 +3880,7 @@ mod tests {
         }];
         app.ssh_key_index = 2;
         let text = render(&mut app);
-        assert!(text.contains("Step 8/15 - SSH key"));
+        assert!(text.contains("Step 9/16 - SSH key"));
         assert!(text.contains("None"));
         assert!(text.contains("Create"));
         assert!(text.contains("id_ed25519"));

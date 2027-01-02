@@ -24,6 +24,8 @@ printf '%s:%s\n' @USERNAME@ @PASSWORD_Q@ | chpasswd
 mkdir -p /home/@USERNAME@/inbox
 chown @USERNAME@: /home/@USERNAME@/inbox
 
+@SUDO_SETUP@
+
 @NETWORK_SETUP@
 @WIRELESS_SETUP@
 @NFTABLES_SETUP@

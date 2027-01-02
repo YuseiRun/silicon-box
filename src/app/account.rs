@@ -5,13 +5,7 @@ use super::*;
 impl App {
     pub(super) fn credentials_error(&self) -> Option<(usize, String)> {
         let name = &self.username.value;
-        let valid_name = !name.is_empty()
-            && name != "root"
-            && !name.starts_with('-')
-            && name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-        if !valid_name {
+        if !generate::valid_username(name) {
             return Some((
                 0,
                 "Username: letters, digits, _ or - only (and not root).".into(),
@@ -60,6 +54,8 @@ impl App {
             | Step::ImportPath
             | Step::ExtractPath
             | Step::ExtractDest
+            | Step::EditSudo
+            | Step::SudoCommands
             | Step::UsbSudo => Mode::Insert,
             _ => Mode::Normal,
         }
@@ -103,14 +99,7 @@ impl App {
                 KeyCode::Enter => match self.credentials_error() {
                     None => {
                         self.error = None;
-                        self.git = false;
-                        self.git_import_config = false;
-                        self.git_config_prompt = false;
-                        self.git_ssh = false;
-                        self.git_ssh_prompt = false;
-                        self.git_config = None;
-                        self.git_config_warning = None;
-                        self.step = Step::GitAsk;
+                        self.step = Step::SudoCommands;
                     }
                     Some((field, message)) => {
                         self.account_field = field;
@@ -284,7 +273,7 @@ mod tests {
         assert_eq!(app.account_field, 0);
         assert!(app.error.is_some());
 
-        // valid ones move on to the git question
+        // valid ones move on to the sudo command list
         app.username = TextInput::new("sibox");
         app.password = TextInput::new("pw");
         app.root_password = TextInput::new("pw");
@@ -294,11 +283,7 @@ mod tests {
         app.git_ssh_prompt = true;
         app.account_field = 3;
         press(app, KeyCode::Enter);
-        assert_eq!(app.step, Step::GitAsk);
-        assert!(!app.git);
-        assert!(!app.git_config_prompt);
-        assert!(!app.git_ssh);
-        assert!(!app.git_ssh_prompt);
+        assert_eq!(app.step, Step::SudoCommands);
         assert!(app.error.is_none());
 
         // Esc goes back to the USB question

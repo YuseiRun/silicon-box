@@ -155,6 +155,10 @@ pub struct App {
     pub password: TextInput,
     pub root_password: TextInput,
     pub autologin: bool,
+    /// comma-separated sudo command list in the New VM wizard
+    pub sudo_commands_input: String,
+    /// VM username shown on the Edit sudo commands screen
+    pub edit_sudo_user: String,
     /// git was requested for the VM
     pub git: bool,
     /// import the host's global git config
@@ -375,6 +379,8 @@ impl App {
             password: TextInput::new(&password),
             root_password: TextInput::new(&password),
             autologin: true,
+            sudo_commands_input: String::new(),
+            edit_sudo_user: String::new(),
             git: false,
             git_import_config: false,
             git_config_prompt: false,
@@ -512,6 +518,7 @@ impl App {
             Step::RamSize => self.key_ram_size(key),
             Step::ConnectScript => self.key_connect_script(key),
             Step::EditNickname => self.key_edit_nickname(key),
+            Step::EditSudo => self.key_edit_sudo(key),
             Step::EditMemory => self.key_edit_memory(key),
             Step::EditMenu => self.key_edit_menu(key),
             Step::EditUsb => self.key_edit_usb(key),
@@ -523,6 +530,7 @@ impl App {
             Step::UsbAsk => self.key_usb_ask(key),
             Step::UsbSelect => self.key_usb_select(key),
             Step::Account => self.handle_account_key(key),
+            Step::SudoCommands => self.key_sudo_commands(key),
             Step::GitAsk => self.key_git_ask(key),
             Step::SshKey => self.key_ssh_key(key),
             Step::GuiAsk => self.key_gui_ask(key),
@@ -1049,9 +1057,9 @@ mod tests {
         assert!(!app.git_config_prompt);
         assert_eq!(app.step, Step::GitAsk);
 
-        // the git question backs to Account
+        // the git question backs to the sudo command step
         app.handle_key(key(KeyCode::Esc));
-        assert_eq!(app.step, Step::Account);
+        assert_eq!(app.step, Step::SudoCommands);
 
         // config: no still asks about openssh, then continues
         app.step = Step::GitAsk;

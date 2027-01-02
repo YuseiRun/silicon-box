@@ -434,6 +434,98 @@ impl App {
             _ => {}
         }
     }
+    /// Open the per-VM sudo command editor using `vm.conf` metadata, with a
+    /// fallback to the generated installer for older VMs.
+    pub(super) fn open_edit_sudo(&mut self) {
+        let dir = self
+            .found_vm
+            .as_ref()
+            .and_then(|(path, _)| path.parent())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.work_dir());
+        let config = generate::read_run_config(&dir);
+        self.edit_sudo_user = config
+            .username
+            .or_else(|| generate::detect_vm_username(&dir))
+            .unwrap_or_else(|| INITIAL_USER.to_string());
+        self.sudo_commands_input = match config.sudo_commands {
+            Some(commands) => generate::format_sudo_commands(&commands),
+            None => generate::DEFAULT_SUDO_INPUT.to_string(),
+        };
+        self.error = None;
+        self.step = Step::EditSudo;
+    }
+
+    pub(super) fn apply_sudo_edit(&mut self) {
+        let username = self.edit_sudo_user.trim().to_string();
+        if !generate::valid_username(&username) {
+            self.error = Some("Invalid VM username for sudo rules.".into());
+            return;
+        }
+        let commands = match generate::sudo_commands_from_input(&self.sudo_commands_input) {
+            Ok(commands) => commands,
+            Err(err) => {
+                self.error = Some(err);
+                return;
+            }
+        };
+        let out = self.work_dir();
+        match generate::generate_edit_sudo(
+            &self.vm_disk_name(),
+            &username,
+            &commands,
+            &self.iso_dir,
+            &out,
+        ) {
+            Ok(file) => {
+                let conf_dir = self
+                    .found_vm
+                    .as_ref()
+                    .and_then(|(path, _)| path.parent())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| out.clone());
+                if let Err(err) =
+                    generate::set_vm_sudo_settings(&conf_dir, &username, &commands)
+                {
+                    self.error = Some(format!("failed to save vm.conf: {err}"));
+                    return;
+                }
+                self.sudo_commands_input = generate::format_sudo_commands(&commands);
+                self.generated = Some(vec![file]);
+                self.error = None;
+                self.notice = None;
+                self.install = Some(InstallState::start(&out, Job::EditSudo));
+                self.step = Step::Installing;
+            }
+            Err(err) => self.error = Some(format!("failed to write script: {err}")),
+        }
+    }
+
+    pub(super) fn key_edit_sudo(&mut self, key: KeyEvent) {
+        let code = key.code;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match code {
+            KeyCode::Char('u') if ctrl => {
+                self.sudo_commands_input.clear();
+                self.error = None;
+            }
+            KeyCode::Char(c) if !c.is_control() => {
+                self.sudo_commands_input.push(c);
+                self.error = None;
+            }
+            KeyCode::Backspace => {
+                self.sudo_commands_input.pop();
+                self.error = None;
+            }
+            KeyCode::Enter => self.apply_sudo_edit(),
+            KeyCode::Esc | KeyCode::Char('h') => {
+                self.error = None;
+                self.step = Step::EditMenu;
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn key_edit_nickname(&mut self, key: KeyEvent) {
         let code = key.code;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -524,10 +616,10 @@ impl App {
         let code = key.code;
         match code {
             KeyCode::Up | KeyCode::Char('k') => {
-                self.edit_index = (self.edit_index + 8) % 9;
+                self.edit_index = (self.edit_index + 9) % 10;
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                self.edit_index = (self.edit_index + 1) % 9;
+                self.edit_index = (self.edit_index + 1) % 10;
             }
             KeyCode::Enter | KeyCode::Char('l') => match self.edit_index {
                 0 => {
@@ -581,6 +673,7 @@ impl App {
                     self.step = Step::ExtractCommand;
                 }
                 7 => self.open_edit_ssh_key(),
+                8 => self.open_edit_sudo(),
                 _ => self.step = Step::Start,
             },
             KeyCode::Esc | KeyCode::Char('h') => self.step = Step::Start,
@@ -1143,6 +1236,137 @@ mod tests {
     }
 
     #[test]
+    fn sudo_edit_keys_loads_metadata_and_writes_script() {
+        let mut temp = temp_app("edit-sudo");
+        let app = &mut temp.app;
+        let folder = temp.dir.join("vms/demo");
+        let disk = folder.join("demo.qcow2");
+        write_qcow2(&disk, 4);
+        std::fs::create_dir_all(&folder).unwrap();
+        generate::write_run_script(
+            &folder,
+            "run.sh",
+            NetMode::InternetOnly,
+            &[],
+            "demo.qcow2",
+            4,
+        )
+        .unwrap();
+        generate::set_vm_sudo_settings(
+            &folder,
+            "alice",
+            &generate::sudo_commands_from_input("poweroff").unwrap(),
+        )
+        .unwrap();
+        app.script_name = "run.sh".into();
+        app.found_vm = Some((disk, 4 << 30));
+        app.step = Step::EditMenu;
+        app.edit_index = 8;
+        press(app, KeyCode::Enter);
+        assert_eq!(app.step, Step::EditSudo);
+        assert_eq!(app.edit_sudo_user, "alice");
+        assert_eq!(app.sudo_commands_input, "/usr/bin/poweroff");
+
+        // typing, backspace and clear
+        press(app, KeyCode::Char('!'));
+        assert_eq!(app.sudo_commands_input, "/usr/bin/poweroff!");
+        press(app, KeyCode::Backspace);
+        assert_eq!(app.sudo_commands_input, "/usr/bin/poweroff");
+        ctrl(app, 'u');
+        assert_eq!(app.sudo_commands_input, "");
+        // invalid list is rejected before writing anything
+        for c in "bad;cmd".chars() {
+            press(app, KeyCode::Char(c));
+        }
+        press(app, KeyCode::Enter);
+        assert_eq!(app.step, Step::EditSudo);
+        assert!(app.error.as_ref().unwrap().contains("Invalid sudo command"));
+        // Back and h return to the menu
+        press(app, KeyCode::Esc);
+        assert_eq!(app.step, Step::EditMenu);
+        app.step = Step::EditSudo;
+        press(app, KeyCode::Char('h'));
+        assert_eq!(app.step, Step::EditMenu);
+
+        // applying writes the offline script and updates vm.conf
+        app.step = Step::EditSudo;
+        app.sudo_commands_input = "poweroff, shutdown".into();
+        // a fake ISO keeps the spawned appliance script from downloading one
+        std::fs::write(app.iso_dir.join(generate::ISO_NAME), "iso").unwrap();
+        press(app, KeyCode::Enter);
+        assert_eq!(app.step, Step::Installing);
+        assert!(app.install.as_ref().unwrap().job == Job::EditSudo);
+        let script = folder.join("edit-sudo-vm.sh");
+        assert!(script.is_file());
+        let text = std::fs::read_to_string(&script).unwrap();
+        assert!(text.contains("alice ALL=(root) /usr/bin/poweroff, /usr/bin/shutdown"));
+        assert_eq!(app.sudo_commands_input, "/usr/bin/poweroff, /usr/bin/shutdown");
+        let config = generate::read_run_config(&folder);
+        assert_eq!(config.username.as_deref(), Some("alice"));
+        assert_eq!(
+            config.sudo_commands,
+            Some(generate::sudo_commands_from_input("poweroff, shutdown").unwrap())
+        );
+        for _ in 0..200 {
+            app.poll_install();
+            if app
+                .install
+                .as_ref()
+                .is_some_and(|state| state.result.is_some())
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            app.install
+                .as_ref()
+                .is_some_and(|state| state.result.is_some())
+        );
+
+        // an older VM without vm.conf metadata falls back to the installer
+        let mut old = temp_app("edit-sudo-old");
+        let old_app = &mut old.app;
+        let old_folder = old.dir.join("vms/legacy");
+        let old_disk = old_folder.join("legacy.qcow2");
+        write_qcow2(&old_disk, 4);
+        std::fs::write(
+            old_folder.join("install-vm.sh"),
+            "id -u bob >/dev/null 2>&1 || useradd -m -s /bin/bash bob\n",
+        )
+        .unwrap();
+        old_app.found_vm = Some((old_disk.clone(), 4 << 30));
+        old_app.step = Step::EditMenu;
+        old_app.edit_index = 8;
+        press(old_app, KeyCode::Enter);
+        assert_eq!(old_app.step, Step::EditSudo);
+        assert_eq!(old_app.edit_sudo_user, "bob");
+        assert_eq!(old_app.sudo_commands_input, generate::DEFAULT_SUDO_INPUT);
+
+        // an invalid username is rejected
+        old_app.edit_sudo_user = "bad;name".into();
+        press(old_app, KeyCode::Enter);
+        assert!(old_app.error.as_ref().unwrap().contains("Invalid VM username"));
+
+        // a file as work dir fails before starting anything
+        let mut blocker = temp_app("edit-sudo-fail");
+        let blocker_app = &mut blocker.app;
+        blocker_app.edit_sudo_user = "alice".into();
+        blocker_app.sudo_commands_input = "poweroff".into();
+        let file = blocker.dir.join("blocker");
+        std::fs::write(&file, "x").unwrap();
+        blocker_app.work_dir = Some(file);
+        blocker_app.apply_sudo_edit();
+        assert!(
+            blocker_app
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("failed to write script")
+        );
+    }
+
+    #[test]
     fn extract_command_keys() {
         let mut temp = temp_app("edit-extract-keys");
         let app = &mut temp.app;
@@ -1324,7 +1548,7 @@ mod tests {
         app.step = Step::EditMenu;
         app.edit_index = 0;
         press(app, KeyCode::Up);
-        assert_eq!(app.edit_index, 8);
+        assert_eq!(app.edit_index, 9);
         press(app, KeyCode::Down);
         assert_eq!(app.edit_index, 0);
 
@@ -1377,9 +1601,15 @@ mod tests {
         press(app, KeyCode::Enter);
         assert_eq!(app.step, Step::SshKey);
 
-        // back
+        // sudo commands
         app.step = Step::EditMenu;
         app.edit_index = 8;
+        press(app, KeyCode::Enter);
+        assert_eq!(app.step, Step::EditSudo);
+
+        // back
+        app.step = Step::EditMenu;
+        app.edit_index = 9;
         press(app, KeyCode::Enter);
         assert_eq!(app.step, Step::Start);
 

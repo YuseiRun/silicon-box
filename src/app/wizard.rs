@@ -95,6 +95,7 @@ impl App {
 
     pub(super) fn write_scripts(&self, out: &Path) -> Result<Vec<PathBuf>, String> {
         let ssh_key = self.ssh_key_setup()?;
+        let sudo_commands = generate::sudo_commands_from_input(&self.sudo_commands_input)?;
         let options = generate::Options {
             disk_gib: self.disk_gib.unwrap_or(10),
             memory_gib: self.memory_gib.unwrap_or(4),
@@ -121,6 +122,7 @@ impl App {
             git_ssh: self.git_ssh,
             ssh_key,
             clean_cache: self.clean_cache,
+            sudo_commands,
         };
         let selected = self.selected_usbs();
         generate::generate(&options, &selected, out)
@@ -147,6 +149,7 @@ impl App {
             .unwrap_or_else(|| INITIAL_PASSWORD.to_string());
         self.password = TextInput::new(&password);
         self.root_password = TextInput::new(&password);
+        self.sudo_commands_input = generate::DEFAULT_SUDO_INPUT.to_string();
         self.packages_input = self.profile_value("default_packages").unwrap_or_default();
         self.vm_dir = self
             .profile_value("vm_dir")
@@ -607,6 +610,47 @@ impl App {
             _ => {}
         }
     }
+    /// Move from the sudo command list to the git questions, starting fresh.
+    pub(super) fn enter_git_ask(&mut self) {
+        self.error = None;
+        self.git = false;
+        self.git_import_config = false;
+        self.git_config_prompt = false;
+        self.git_ssh = false;
+        self.git_ssh_prompt = false;
+        self.git_config = None;
+        self.git_config_warning = None;
+        self.step = Step::GitAsk;
+    }
+
+    pub(super) fn key_sudo_commands(&mut self, key: KeyEvent) {
+        let code = key.code;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match code {
+            KeyCode::Char('u') if ctrl => {
+                self.sudo_commands_input.clear();
+                self.error = None;
+            }
+            KeyCode::Char(c) if !c.is_control() => {
+                self.sudo_commands_input.push(c);
+                self.error = None;
+            }
+            KeyCode::Backspace => {
+                self.sudo_commands_input.pop();
+                self.error = None;
+            }
+            KeyCode::Enter => match generate::sudo_commands_from_input(&self.sudo_commands_input) {
+                Ok(commands) => {
+                    self.sudo_commands_input = generate::format_sudo_commands(&commands);
+                    self.enter_git_ask();
+                }
+                Err(err) => self.error = Some(err),
+            },
+            KeyCode::Esc | KeyCode::Char('h') => self.step = Step::Account,
+            _ => {}
+        }
+    }
+
     pub(super) fn key_git_ask(&mut self, key: KeyEvent) {
         let code = key.code;
         match code {
@@ -679,7 +723,7 @@ impl App {
                 } else if self.git_config_prompt {
                     self.git_config_prompt = false;
                 } else {
-                    self.step = Step::Account;
+                    self.step = Step::SudoCommands;
                 }
             }
             _ => {}
@@ -1144,8 +1188,10 @@ mod tests {
             .unwrap();
         app.profiles = registry.profiles().unwrap();
         app.wizard_profile = Some(id);
+        app.sudo_commands_input = "custom".into();
         app.apply_profile_to_wizard();
         assert_eq!(app.extract_dest, "/tmp/from-profile");
+        assert_eq!(app.sudo_commands_input, generate::DEFAULT_SUDO_INPUT);
 
         // a cleared profile falls back to the home folder
         app.registry
@@ -1435,6 +1481,60 @@ mod tests {
     }
 
     #[test]
+    fn sudo_commands_step_validates_and_continues() {
+        let mut temp = wizard_app("wizard-sudo");
+        let app = &mut temp.app;
+        app.username = crate::input::TextInput::new("alice");
+        app.step = Step::SudoCommands;
+        app.sudo_commands_input = "poweroff".into();
+
+        press(app, KeyCode::Char('x'));
+        assert_eq!(app.sudo_commands_input, "poweroffx");
+        press(app, KeyCode::Backspace);
+        assert_eq!(app.sudo_commands_input, "poweroff");
+        press(app, KeyCode::Enter);
+        assert_eq!(app.step, Step::GitAsk);
+        assert_eq!(app.sudo_commands_input, "/usr/bin/poweroff");
+
+        // invalid commands stay on the step with an error
+        app.step = Step::SudoCommands;
+        ctrl(app, 'u');
+        assert_eq!(app.sudo_commands_input, "");
+        for c in "poweroff; reboot".chars() {
+            press(app, KeyCode::Char(c));
+        }
+        press(app, KeyCode::Enter);
+        assert_eq!(app.step, Step::SudoCommands);
+        assert!(app.error.is_some());
+
+        // Back and h return to Account, then Esc on Account returns to USB
+        press(app, KeyCode::Esc);
+        assert_eq!(app.step, Step::Account);
+        app.step = Step::SudoCommands;
+        press(app, KeyCode::Char('h'));
+        assert_eq!(app.step, Step::Account);
+
+        // custom list reaches the generated installer and vm.conf
+        app.step = Step::SudoCommands;
+        app.sudo_commands_input = "poweroff, /usr/bin/systemctl restart foo".into();
+        press(app, KeyCode::Enter);
+        assert_eq!(app.step, Step::GitAsk);
+        app.username = crate::input::TextInput::new("alice");
+        app.password = crate::input::TextInput::new("pw");
+        app.root_password = crate::input::TextInput::new("pw");
+        let out = temp.dir.join("custom-out");
+        std::fs::create_dir_all(&out).unwrap();
+        app.write_scripts(&out).unwrap();
+        let install = std::fs::read_to_string(out.join("install-vm.sh")).unwrap();
+        assert!(install.contains(
+            "alice ALL=(root) /usr/bin/poweroff, /usr/bin/systemctl restart foo"
+        ));
+        let conf = std::fs::read_to_string(out.join("vm.conf")).unwrap();
+        assert!(conf.contains("user=alice"));
+        assert!(conf.contains("sudo=/usr/bin/poweroff, /usr/bin/systemctl restart foo"));
+    }
+
+    #[test]
     fn git_question_walks_through_the_prompt() {
         let mut temp = wizard_app("wizard-git");
         let app = &mut temp.app;
@@ -1448,7 +1548,7 @@ mod tests {
         assert!(!app.git_config_prompt);
         assert_eq!(app.step, Step::GitAsk);
         press(app, KeyCode::Esc);
-        assert_eq!(app.step, Step::Account);
+        assert_eq!(app.step, Step::SudoCommands);
 
         // Esc from the openssh prompt goes back to the config prompt
         app.step = Step::GitAsk;

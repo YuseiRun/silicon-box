@@ -43,6 +43,7 @@ pub enum Step {
     UsbAsk,
     UsbSelect,
     Account,
+    SudoCommands,
     GitAsk,
     SshKey,
     GuiAsk,
@@ -62,6 +63,7 @@ pub enum Step {
     EditNet,
     EditMemory,
     EditNickname,
+    EditSudo,
     ConnectScript,
     Installing,
     Done,
@@ -441,6 +443,14 @@ pub const EDIT_NET_STAGES: [&str; 4] = [
     "Finishing up",
 ];
 
+/// Sudo-edit stages, in order.
+pub const EDIT_SUDO_STAGES: [&str; 4] = [
+    "Preparing the Arch ISO",
+    "Booting the appliance",
+    "Updating sudo commands",
+    "Finishing up",
+];
+
 /// Update-rules stages, in order.
 pub const UPDATE_RULES_STAGES: [&str; 4] = [
     "Preparing the Arch ISO",
@@ -471,6 +481,7 @@ pub enum Job {
     Expand,
     EditNet,
     EditSsh,
+    EditSudo,
     Extract,
     Inject,
     UpdateIso,
@@ -484,6 +495,7 @@ impl Job {
             Job::Expand => "expand-vm.sh",
             Job::EditNet => "edit-net-vm.sh",
             Job::EditSsh => "edit-ssh-vm.sh",
+            Job::EditSudo => "edit-sudo-vm.sh",
             Job::Extract => "extract-vm.sh",
             Job::Inject => "inject-vm.sh",
             Job::UpdateIso => "update-iso.sh",
@@ -497,6 +509,7 @@ impl Job {
             Job::Expand => &EXPAND_STAGES,
             Job::EditNet => &EDIT_NET_STAGES,
             Job::EditSsh => &EDIT_SSH_STAGES,
+            Job::EditSudo => &EDIT_SUDO_STAGES,
             Job::Extract | Job::Inject => &EXTRACT_STAGES,
             Job::UpdateIso => &UPDATE_STAGES,
             Job::UpdateRules => &UPDATE_RULES_STAGES,
@@ -509,6 +522,7 @@ impl Job {
             Job::Expand => "VM expanded successfully!",
             Job::EditNet => "Connectivity updated!",
             Job::EditSsh => "SSH key updated!",
+            Job::EditSudo => "Sudo commands updated!",
             Job::Extract => "Files extracted!",
             Job::Inject => "Files injected!",
             Job::UpdateIso => "Arch ISO updated!",
@@ -523,6 +537,7 @@ impl Job {
             Job::Expand => "expanding the VM disk",
             Job::EditNet => "editing the VM connectivity",
             Job::EditSsh => "editing the VM SSH key",
+            Job::EditSudo => "editing the VM sudo commands",
             Job::Extract => "extracting files",
             Job::Inject => "injecting files",
             Job::UpdateIso => "updating the Arch ISO",
@@ -693,6 +708,17 @@ pub fn stage_for_line(job: Job, line: &str) -> Option<usize> {
                 return None;
             }
         }
+        Job::EditSudo => {
+            if line.contains(">> downloading") || line.contains(">> extracting kernel") {
+                0
+            } else if line.contains(">> booting the appliance") {
+                1
+            } else if line.contains("### [guest] sudoers") {
+                2
+            } else {
+                return None;
+            }
+        }
         Job::Extract | Job::Inject => {
             if line.contains(">> downloading") || line.contains(">> extracting kernel") {
                 0
@@ -827,6 +853,8 @@ mod tests {
             Job::Install,
             Job::Expand,
             Job::EditNet,
+            Job::EditSsh,
+            Job::EditSudo,
             Job::Extract,
             Job::Inject,
             Job::UpdateIso,
@@ -841,10 +869,13 @@ mod tests {
         assert_eq!(Job::Install.stages(), &STAGES);
         assert_eq!(Job::Expand.stages(), &EXPAND_STAGES);
         assert_eq!(Job::EditNet.stages(), &EDIT_NET_STAGES);
+        assert_eq!(Job::EditSsh.stages(), &EDIT_SSH_STAGES);
+        assert_eq!(Job::EditSudo.stages(), &EDIT_SUDO_STAGES);
         assert_eq!(Job::Extract.stages(), &EXTRACT_STAGES);
         assert_eq!(Job::Inject.stages(), &EXTRACT_STAGES);
         assert_eq!(Job::UpdateIso.stages(), &UPDATE_STAGES);
         assert_eq!(Job::UpdateRules.stages(), &UPDATE_RULES_STAGES);
+        assert_eq!(Job::EditSudo.script(), "edit-sudo-vm.sh");
         assert_eq!(Job::UpdateRules.script(), "update-rules-vm.sh");
     }
 
@@ -869,6 +900,14 @@ mod tests {
             (Job::EditNet, ">> extracting kernel", 0),
             (Job::EditNet, ">> booting the appliance", 1),
             (Job::EditNet, "### [guest] firewall", 2),
+            (Job::EditSsh, ">> downloading", 0),
+            (Job::EditSsh, ">> extracting kernel", 0),
+            (Job::EditSsh, ">> booting the appliance", 1),
+            (Job::EditSsh, "### [guest] ssh key", 2),
+            (Job::EditSudo, ">> downloading", 0),
+            (Job::EditSudo, ">> extracting kernel", 0),
+            (Job::EditSudo, ">> booting the appliance", 1),
+            (Job::EditSudo, "### [guest] sudoers", 2),
             (Job::Extract, ">> downloading", 0),
             (Job::Extract, ">> booting the appliance", 1),
             (Job::Extract, "### [guest] mount", 2),
@@ -891,6 +930,8 @@ mod tests {
             Job::Install,
             Job::Expand,
             Job::EditNet,
+            Job::EditSsh,
+            Job::EditSudo,
             Job::Extract,
             Job::Inject,
             Job::UpdateIso,

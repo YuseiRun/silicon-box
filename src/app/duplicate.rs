@@ -336,6 +336,12 @@ mod tests {
             6,
         )
         .unwrap();
+        generate::set_vm_sudo_settings(
+            &folder,
+            "opencode",
+            &generate::sudo_commands_from_input(generate::DEFAULT_SUDO_INPUT).unwrap(),
+        )
+        .unwrap();
         if !usbs.is_empty() {
             generate::write_usb_rules(&folder, &sanitize_stem(name), &refs).unwrap();
         }
@@ -464,6 +470,8 @@ mod tests {
         assert!(conf.contains("disk=copy.qcow2"));
         assert!(conf.contains("net=intranet"));
         assert!(conf.contains("mem=6"));
+        assert!(conf.contains("user=opencode"));
+        assert!(conf.contains("sudo=/usr/bin/poweroff, /usr/bin/shutdown"));
         let usb_rules = fs::read_to_string(dest_dir.join(generate::USB_RULES)).unwrap();
         assert!(usb_rules.contains("\"copy\""));
         let helper = fs::read_to_string(dest_dir.join(generate::USB_HELPER)).unwrap();

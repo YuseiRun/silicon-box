@@ -50,14 +50,6 @@ build-linux:
     - if: '$CI_COMMIT_BRANCH == "main"'
   script:
     - ./build-scripts/build-linux.sh
-    - |
-      for file in dist/silicon-box-linux-*; do
-        if command -v sha256sum >/dev/null 2>&1; then
-          (cd dist && sha256sum "$(basename "$file")") > "$file.sha256"
-        else
-          (cd dist && shasum -a 256 "$(basename "$file")") > "$file.sha256"
-        fi
-      done
   artifacts:
     paths:
       - dist/silicon-box-linux-*
@@ -70,17 +62,9 @@ build-linux-full:
   script:
     - apt-get update && apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils
     - bash ./build-scripts/build-linux-full.sh
-    - |
-      file=dist/silicon-box-linux-full.tar.gz
-      if command -v sha256sum >/dev/null 2>&1; then
-        (cd dist && sha256sum "$(basename "$file")") > "$file.sha256"
-      else
-        (cd dist && shasum -a 256 "$(basename "$file")") > "$file.sha256"
-      fi
   artifacts:
     paths:
       - dist/silicon-box-linux-full.tar.gz
-      - dist/silicon-box-linux-full.tar.gz.sha256
     expire_in: never
 
 # macOS / Windows builds need runners with those operating systems and, for the
@@ -159,6 +143,4 @@ release:
       release-cli create --name "$TAG" --tag-name "$TAG" --ref "$CI_COMMIT_SHA" \
         --description "Automated release $TAG" \
         --assets-link "{\"name\":\"silicon-box-linux-x86_64\",\"url\":\"$CI_PROJECT_URL/-/jobs/artifacts/$CI_COMMIT_SHA/raw/dist/silicon-box-linux-x86_64?job=build-linux\"}" \
-        --assets-link "{\"name\":\"silicon-box-linux-x86_64.sha256\",\"url\":\"$CI_PROJECT_URL/-/jobs/artifacts/$CI_COMMIT_SHA/raw/dist/silicon-box-linux-x86_64.sha256?job=build-linux\"}" \
-        --assets-link "{\"name\":\"silicon-box-linux-full.tar.gz\",\"url\":\"$CI_PROJECT_URL/-/jobs/artifacts/$CI_COMMIT_SHA/raw/dist/silicon-box-linux-full.tar.gz?job=build-linux-full\"}" \
-        --assets-link "{\"name\":\"silicon-box-linux-full.tar.gz.sha256\",\"url\":\"$CI_PROJECT_URL/-/jobs/artifacts/$CI_COMMIT_SHA/raw/dist/silicon-box-linux-full.tar.gz.sha256?job=build-linux-full\"}"
+        --assets-link "{\"name\":\"silicon-box-linux-full.tar.gz\",\"url\":\"$CI_PROJECT_URL/-/jobs/artifacts/$CI_COMMIT_SHA/raw/dist/silicon-box-linux-full.tar.gz?job=build-linux-full\"}"

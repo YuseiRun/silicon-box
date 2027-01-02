@@ -94,15 +94,6 @@ jobs:
           restore-keys: ${{ runner.os }}-cargo-
       - name: Build
         run: ./build-scripts/build-linux.sh
-      - name: Create checksums
-        run: |
-          for file in dist/silicon-box-linux-*; do
-            if command -v sha256sum >/dev/null 2>&1; then
-              (cd dist && sha256sum "$(basename "$file")") > "$file.sha256"
-            else
-              (cd dist && shasum -a 256 "$(basename "$file")") > "$file.sha256"
-            fi
-          done
       - name: Upload to release
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -138,21 +129,13 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 qemu-utils
       - name: Build bundled release
         run: bash ./build-scripts/build-linux-full.sh
-      - name: Create checksum
-        run: |
-          file=dist/silicon-box-linux-full.tar.gz
-          if command -v sha256sum >/dev/null 2>&1; then
-            (cd dist && sha256sum "$(basename "$file")") > "$file.sha256"
-          else
-            (cd dist && shasum -a 256 "$(basename "$file")") > "$file.sha256"
-          fi
       - name: Upload to release
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
           API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
           RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
         run: |
-          for file in dist/silicon-box-linux-full.tar.gz dist/silicon-box-linux-full.tar.gz.sha256; do
+          for file in dist/silicon-box-linux-full.tar.gz; do
             curl -sf -X POST -H "Authorization: token $TOKEN" \
               -F "attachment=@$file" "$API/releases/$RELEASE_ID/assets?name=$(basename "$file")"
           done

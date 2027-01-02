@@ -31,14 +31,12 @@ mod state;
 #[cfg(test)]
 pub(crate) mod testing;
 mod transfer;
-mod update;
 mod vm;
 mod wizard;
 
 pub(crate) use paths::sanitize_stem;
 use paths::*;
 pub use state::*;
-pub use update::{AppUpdate, UpdateState};
 
 pub struct App {
     pub step: Step,
@@ -101,10 +99,6 @@ pub struct App {
     pub theme_saved: usize,
     /// launch script the main loop should run, if any
     pub pending_run: Option<PathBuf>,
-    /// in-app self-update state (release check, download, install)
-    pub app_update: AppUpdate,
-    /// set when the user accepted the restart after installing an update
-    pub restart: Option<crate::update::install::RestartPlan>,
     pub scripts: Vec<String>,
     pub script_cursor: usize,
     pub settings_index: usize,
@@ -335,8 +329,6 @@ impl App {
             theme_index,
             theme_saved: theme_index,
             pending_run: None,
-            app_update: AppUpdate::new(),
-            restart: None,
             scripts: Vec::new(),
             script_cursor: 0,
             settings_index: 0,
@@ -466,9 +458,6 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
-        if self.handle_update_key(key) {
-            return;
-        }
         let code = key.code;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         // Ctrl+C works everywhere: in text inputs it would otherwise be

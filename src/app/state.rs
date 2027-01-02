@@ -328,7 +328,7 @@ pub const INITIAL_USER: &str = "sibox";
 pub const INITIAL_PASSWORD: &str = "";
 
 /// Entries in the Settings menu (see `draw_settings`).
-pub const SETTINGS_ITEMS: usize = 9;
+pub const SETTINGS_ITEMS: usize = 8;
 
 /// Built-in extract command; `$SRC`, `$OUT`, `$IMAGE_NAME` and
 /// `$EXTRACT_PATH` are exported in the appliance.

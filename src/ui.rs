@@ -126,6 +126,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 Step::Confirm => draw_confirm(frame, app, cols[0]),
                 Step::DeleteVm => draw_delete_vm(frame, app, cols[0]),
                 Step::ConfirmDelete => draw_confirm_delete(frame, app, cols[0]),
+                Step::DuplicateConfirm => draw_duplicate_confirm(frame, app, cols[0]),
+                Step::DuplicateName => draw_duplicate_name(frame, app, cols[0]),
+                Step::UpdateRulesConfirm => draw_update_rules_confirm(frame, app, cols[0]),
                 Step::EditMenu => draw_edit_menu(frame, app, cols[0]),
                 Step::EditUsb => draw_edit_usb(frame, app, cols[0]),
                 Step::EditNet => draw_edit_net(frame, app, cols[0]),
@@ -538,7 +541,7 @@ fn draw_banner(frame: &mut Frame, app: &App, area: Rect) {
 fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     let hints = match app.step {
         Step::Start => "j/k: choose   Enter: select   Esc: quit",
-        Step::List => "j/k: choose   Enter: open/import   y/n: remove missing   h/Esc: back",
+        Step::List => "j/k: choose   Enter: open/import/update   y/n: remove missing   h/Esc: back",
         Step::Settings => "j/k: choose   Enter: select   h/Esc: back",
         Step::Updates => "r: check again   d: download the new ISO   h/Esc: back",
         Step::Themes => "j/k: preview   Enter: keep   h/Esc: revert",
@@ -555,6 +558,9 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         Step::VmMenu => "j/k: choose   Enter: select   h/Esc: back",
         Step::DeleteVm => "j/k: choose   Enter: select   h/Esc: back",
         Step::ConfirmDelete => "y: delete   n/Esc: cancel",
+        Step::DuplicateConfirm => "y: continue   n/Esc: cancel",
+        Step::DuplicateName => "type a name   Enter: duplicate   Esc: back",
+        Step::UpdateRulesConfirm => "y: update every VM   n/Esc: cancel",
         Step::ImportPath => "type a path   Tab: complete   Enter: import   h/Esc: back",
         Step::RelinkPath => "type the new path   Enter: reconnect   h/Esc: back",
         Step::ExtractPath => {
@@ -597,6 +603,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             Some(Job::EditSsh) => "updating the SSH key... this takes a minute",
             Some(Job::Extract) => "extracting files from the VM... this takes a few minutes",
             Some(Job::UpdateIso) => "downloading the new Arch ISO...",
+            Some(Job::UpdateRules) => "updating VM rules... this takes a few minutes",
             _ => "installing the VM... this can take 10-20 minutes",
         },
         Step::Done => {
@@ -757,6 +764,10 @@ fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
     items.push(ListItem::new(Line::from(vec![
         Span::styled("+ Import ", accent().add_modifier(Modifier::BOLD)),
         Span::raw("a QEMU VM file (.qcow2)"),
+    ])));
+    items.push(ListItem::new(Line::from(vec![
+        Span::styled("Update VM rules ", accent().add_modifier(Modifier::BOLD)),
+        Span::raw("harden existing VMs (accounts and firewall)"),
     ])));
 
     let list = List::new(items)
@@ -1427,6 +1438,7 @@ fn draw_vm_menu(frame: &mut Frame, app: &App, area: Rect) {
         ListItem::new("Edit    - expand, USB, connectivity, memory, nickname"),
         ListItem::new("Extract - copy a file or folder out of the VM"),
         ListItem::new("Inject  - send files or folders into the VM"),
+        ListItem::new("Duplicate - copy the VM and its scripts under a new name"),
         ListItem::new("Delete  - remove it from the list or delete its files"),
         ListItem::new("Back"),
     ];
@@ -2883,6 +2895,89 @@ fn draw_delete_vm(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_stateful_widget(list, rows[1], &mut state);
 }
 
+fn draw_duplicate_confirm(frame: &mut Frame, app: &App, area: Rect) {
+    let name = app.selected_vm_name();
+    let gib = app.duplicate_gib.unwrap_or_default();
+    let free = app.free_disk_gib.unwrap_or_default();
+    let mut lines = vec![
+        heading("Duplicate VM"),
+        Line::from(""),
+        Line::from(format!("Copy {name} ({gib} GiB)?")),
+        Line::from(Span::styled(
+            format!("This computer has {free} GiB free."),
+            dim(),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "More than half of the free space: you won't be able to remove files using the TUI without that extra space.",
+            Style::default().fg(theme::theme().warning),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("[y]", accent().add_modifier(Modifier::BOLD)),
+            Span::raw(" yes     "),
+            Span::styled("[n]", accent().add_modifier(Modifier::BOLD)),
+            Span::raw(" no"),
+        ]),
+    ];
+    push_error(&mut lines, app);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn draw_duplicate_name(frame: &mut Frame, app: &App, area: Rect) {
+    let mut lines = vec![
+        heading("Duplicate VM"),
+        Line::from(""),
+        Line::from("Name for the new VM:"),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  > ", accent()),
+            Span::styled(
+                format!("{}_", app.duplicate_name_input),
+                Style::default()
+                    .fg(theme::theme().input)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "The disk and scripts are copied into a folder named after the VM.",
+            dim(),
+        )),
+    ];
+    push_error(&mut lines, app);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn draw_update_rules_confirm(frame: &mut Frame, app: &App, area: Rect) {
+    let count = app.vms.iter().filter(|vm| vm.exists()).count();
+    let mut lines = vec![
+        heading("Update VM rules"),
+        Line::from(""),
+        Line::from(format!(
+            "Harden the account and firewall rules of {count} existing VM(s) offline?"
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "This could cause issues within already created VMs. Please confirm you want to continue.",
+            Style::default().fg(theme::theme().warning),
+        )),
+        Line::from(Span::styled(
+            "The VMs are updated from the Arch ISO appliance and are never booted.",
+            dim(),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("[y]", accent().add_modifier(Modifier::BOLD)),
+            Span::raw(" yes     "),
+            Span::styled("[n]", accent().add_modifier(Modifier::BOLD)),
+            Span::raw(" no"),
+        ]),
+    ];
+    push_error(&mut lines, app);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
 fn draw_confirm_delete(frame: &mut Frame, app: &App, area: Rect) {
     let name = app.selected_vm_name();
     let mut lines = vec![heading("Are you sure?"), Line::from("")];
@@ -3249,6 +3344,7 @@ fn draw_done(frame: &mut Frame, app: &App, area: Rect) {
                 Job::Extract => "Extract failed",
                 Job::Inject => "Inject failed",
                 Job::UpdateIso => "ISO update failed",
+                Job::UpdateRules => "VM rules update failed",
             };
             lines.push(Line::from(Span::styled(
                 title,
@@ -3537,6 +3633,9 @@ mod tests {
             Step::VmMenu,
             Step::DeleteVm,
             Step::ConfirmDelete,
+            Step::DuplicateConfirm,
+            Step::DuplicateName,
+            Step::UpdateRulesConfirm,
             Step::Defaults,
             Step::DefaultEdit,
             Step::ConnectScript,
@@ -3551,6 +3650,64 @@ mod tests {
             let text = render(&mut app);
             assert!(text.contains("██"), "{step:?} missing logo");
         }
+    }
+
+    #[test]
+    fn duplicate_and_update_rules_screens_render() {
+        let mut app = app_at(Step::List);
+        let disk = std::env::temp_dir().join(format!(
+            "silicon-box-ui-duplicate-{}.qcow2",
+            std::process::id()
+        ));
+        std::fs::write(&disk, "x").unwrap();
+        app.found_vm = Some((disk.clone(), 7 << 30));
+        app.duplicate_gib = Some(7);
+        app.free_disk_gib = Some(8);
+        app.vms = vec![crate::registry::VmRecord {
+            id: 1,
+            name: "demo".into(),
+            path: disk.clone(),
+        }];
+        app.selected_vm = Some(1);
+        let text = render(&mut app);
+        assert!(text.contains("Update VM rules"));
+        assert!(text.contains("harden existing VMs"));
+
+        app.step = Step::VmMenu;
+        let text = render(&mut app);
+        assert!(text.contains("Duplicate - copy the VM and its scripts under a new name"));
+
+        app.step = Step::DuplicateConfirm;
+        let text = render(&mut app);
+        assert!(text.contains("Copy demo (7 GiB)?"));
+        assert!(text.contains("8 GiB free"));
+
+        app.step = Step::DuplicateName;
+        app.duplicate_name_input = "copy".into();
+        let text = render(&mut app);
+        assert!(text.contains("> copy_"));
+
+        app.step = Step::UpdateRulesConfirm;
+        let text = render(&mut app);
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains("This could cause issues within already created VMs. Please confirm")
+        );
+        assert!(flat.contains("you want to continue."));
+
+        // progress and failure titles for the update-rules job
+        let (_tx, rx) = mpsc::channel();
+        app.step = Step::Installing;
+        app.install = Some(InstallState {
+            job: Job::UpdateRules,
+            current: 1,
+            log: vec![">> booting the appliance VM".into()],
+            rx,
+            result: None,
+            pid: Default::default(),
+        });
+        assert!(render(&mut app).contains("updating VM rules"));
+        let _ = std::fs::remove_file(&disk);
     }
 
     #[test]

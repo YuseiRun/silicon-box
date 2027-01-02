@@ -27,7 +27,7 @@ impl App {
             .as_ref()
             .and_then(|registry| registry.vms().ok())
             .unwrap_or_default();
-        let total = self.vms.len() + 1;
+        let total = self.vms.len() + 2;
         if self.list_index >= total {
             self.list_index = total - 1;
         }
@@ -44,11 +44,13 @@ impl App {
                 self.selected_vm = Some(record.id);
                 self.found_vm = Some((record.path, size));
                 self.menu_index = 0;
+                self.error = None;
+                self.notice = None;
                 self.step = Step::VmMenu;
             } else {
                 self.confirm_remove = Some(record.id);
             }
-        } else {
+        } else if self.list_index == self.vms.len() {
             // start where the VM images are saved
             let _ = std::fs::create_dir_all(&self.vm_dir);
             let mut start = self.vm_dir.display().to_string();
@@ -59,6 +61,61 @@ impl App {
             self.error = None;
             self.step = Step::ImportPath;
             self.refresh_completions();
+        } else {
+            self.open_update_rules_confirm();
+        }
+    }
+
+    /// The List -> "Update VM rules" entry: warn first, then harden every
+    /// existing registered VM offline.
+    pub(super) fn open_update_rules_confirm(&mut self) {
+        self.refresh_vms();
+        self.error = None;
+        self.notice = None;
+        if !self.vms.iter().any(|vm| vm.exists()) {
+            self.error = Some("No existing VMs to update.".into());
+            return;
+        }
+        self.step = Step::UpdateRulesConfirm;
+    }
+
+    pub(super) fn start_update_rules(&mut self) {
+        self.refresh_vms();
+        let mut disks = Vec::new();
+        for vm in &self.vms {
+            if vm.exists() && !disks.contains(&vm.path) {
+                disks.push(vm.path.clone());
+            }
+        }
+        if disks.is_empty() {
+            self.error = Some("No existing VMs to update.".into());
+            self.step = Step::List;
+            return;
+        }
+        let out = self.work_dir();
+        match generate::generate_update_rules(&disks, &self.iso_dir, &out) {
+            Ok(file) => {
+                self.generated = Some(vec![file]);
+                self.error = None;
+                self.notice = None;
+                self.install = Some(InstallState::start(&out, Job::UpdateRules));
+                self.step = Step::Installing;
+            }
+            Err(err) => {
+                self.error = Some(format!("failed to write update rules script: {err}"));
+                self.step = Step::List;
+            }
+        }
+    }
+
+    pub(super) fn key_update_rules_confirm(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => self.start_update_rules(),
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('h') => {
+                self.error = None;
+                self.step = Step::List;
+            }
+            _ => {}
         }
     }
 
@@ -218,10 +275,10 @@ impl App {
         let code = key.code;
         match code {
             KeyCode::Up | KeyCode::Char('k') => {
-                self.menu_index = (self.menu_index + 5) % 6;
+                self.menu_index = (self.menu_index + 6) % 7;
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                self.menu_index = (self.menu_index + 1) % 6;
+                self.menu_index = (self.menu_index + 1) % 7;
             }
             KeyCode::Enter | KeyCode::Char('l') => match self.menu_index {
                 0 => self.boot_selected(),
@@ -249,6 +306,10 @@ impl App {
                     self.refresh_completions();
                 }
                 4 => {
+                    self.error = None;
+                    self.start_duplicate();
+                }
+                5 => {
                     self.delete_index = 0;
                     self.error = None;
                     self.step = Step::DeleteVm;
@@ -383,7 +444,7 @@ mod tests {
         let app = &mut temp.app;
         app.list_index = 5;
         app.refresh_vms();
-        assert_eq!(app.list_index, 0, "only the import entry is left");
+        assert_eq!(app.list_index, 1, "import and update rules are left");
     }
 
     #[test]
@@ -563,7 +624,7 @@ mod tests {
         app.menu_index = 0;
 
         press(app, KeyCode::Up);
-        assert_eq!(app.menu_index, 5);
+        assert_eq!(app.menu_index, 6);
         press(app, KeyCode::Down);
         assert_eq!(app.menu_index, 0);
 
@@ -591,15 +652,22 @@ mod tests {
         assert_eq!(app.inject_dest, "/home/sibox/inbox");
         assert_eq!(app.inject_input, app.inject_start_input());
 
-        // delete
+        // duplicate: no VM selected
         app.step = Step::VmMenu;
         app.menu_index = 4;
+        press(app, KeyCode::Enter);
+        assert!(app.error.as_ref().unwrap().contains("No VM selected"));
+        assert_eq!(app.step, Step::VmMenu);
+
+        // delete
+        app.step = Step::VmMenu;
+        app.menu_index = 5;
         press(app, KeyCode::Enter);
         assert_eq!(app.step, Step::DeleteVm);
 
         // back to the list
         app.step = Step::VmMenu;
-        app.menu_index = 5;
+        app.menu_index = 6;
         press(app, KeyCode::Enter);
         assert_eq!(app.step, Step::List);
 

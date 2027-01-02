@@ -336,7 +336,7 @@ mod tests {
         tx.send(InstallMsg::Done(Ok(()))).unwrap();
         app.poll_install();
         assert_eq!(app.step, Step::Done);
-        assert_eq!(app.list_index, 1, "list cursor is clamped after a refresh");
+        assert_eq!(app.list_index, 2, "list cursor is clamped after a refresh");
         let vms = app.registry.as_ref().unwrap().vms().unwrap();
         assert_eq!(vms.len(), 1);
         assert_eq!(vms[0].name, "demo");

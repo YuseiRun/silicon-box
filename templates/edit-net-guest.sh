@@ -9,9 +9,15 @@ echo '### [guest] mount'
 mount "${DISK}1" "$MNT"
 
 echo '### [guest] firewall'
+if [ -f "$MNT/etc/nftables.conf" ]; then
+    chattr -i "$MNT/etc/nftables.conf" 2>/dev/null || true
+fi
 cat > "$MNT/etc/nftables.conf" <<'NFT_EOF'
 @NFT_RULES@
 NFT_EOF
+chown 0:0 "$MNT/etc/nftables.conf"
+chmod 600 "$MNT/etc/nftables.conf"
+chattr +i "$MNT/etc/nftables.conf"
 
 if [ "@ENABLE_NFT@" = "1" ]; then
     mkdir -p "$MNT/etc/systemd/system/multi-user.target.wants"

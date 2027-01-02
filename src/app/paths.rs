@@ -46,16 +46,18 @@ pub(super) fn unique_log_path(dir: &Path, base: &str) -> PathBuf {
 /// Keep a name boring enough for a file name and the generated shell
 /// scripts: letters, digits, '.', '_' and '-'.
 pub(crate) fn sanitize_stem(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
+    let mut cleaned = String::new();
+    for c in raw.chars() {
+        let c = if c.is_ascii_alphanumeric() || matches!(c, '.' | '_') {
+            c
+        } else {
+            '-'
+        };
+        if c == '-' && cleaned.ends_with('-') {
+            continue;
+        }
+        cleaned.push(c);
+    }
     let cleaned = cleaned.trim_matches(|c| c == '-' || c == '.').to_string();
     if cleaned.is_empty() {
         "vm".to_string()
@@ -248,6 +250,8 @@ mod tests {
     #[test]
     fn stems_stay_boring() {
         assert_eq!(sanitize_stem("My VM!"), "My-VM");
+        assert_eq!(sanitize_stem("demo (1)"), "demo-1");
+        assert_eq!(sanitize_stem("demo  --  (1)"), "demo-1");
         assert_eq!(sanitize_stem("..."), "vm");
         assert_eq!(sanitize_stem("a.b_c-d"), "a.b_c-d");
     }

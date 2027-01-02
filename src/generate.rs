@@ -29,6 +29,8 @@ const EXPAND_TEMPLATE: &str = include_str!("../templates/expand-vm.sh");
 const EXPAND_GUEST_TEMPLATE: &str = include_str!("../templates/expand-guest.sh");
 const EDIT_NET_TEMPLATE: &str = include_str!("../templates/edit-net-vm.sh");
 const EDIT_NET_GUEST_TEMPLATE: &str = include_str!("../templates/edit-net-guest.sh");
+const UPDATE_RULES_TEMPLATE: &str = include_str!("../templates/update-rules-vm.sh");
+const UPDATE_RULES_GUEST_TEMPLATE: &str = include_str!("../templates/update-rules-guest.sh");
 const EDIT_SSH_TEMPLATE: &str = include_str!("../templates/edit-ssh-vm.sh");
 const EDIT_SSH_GUEST_TEMPLATE: &str = include_str!("../templates/edit-ssh-guest.sh");
 const EXTRACT_TEMPLATE: &str = include_str!("../templates/extract-vm.sh");
@@ -520,6 +522,7 @@ pub fn read_run_config(dir: &Path) -> RunConfig {
                                 | "expand-vm.sh"
                                 | "edit-net-vm.sh"
                                 | "edit-ssh-vm.sh"
+                                | "update-rules-vm.sh"
                                 | "extract-vm.sh"
                         )
                     )
@@ -687,6 +690,38 @@ pub fn generate_edit_net(
         .replace("@DRIVER@", DRIVER_TEMPLATE.trim_end());
 
     let path = out.join("edit-net-vm.sh");
+    fs::write(&path, script)?;
+    make_executable(&path)?;
+    Ok(path)
+}
+
+/// Generate `update-rules-vm.sh`: hardens the accounts and firewall of
+/// existing VMs offline.
+pub fn generate_update_rules(disks: &[PathBuf], iso_dir: &Path, out: &Path) -> io::Result<PathBuf> {
+    if disks.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no VM disks to update",
+        ));
+    }
+    let list = disks
+        .iter()
+        .map(|disk| shell_quote(&disk.display().to_string()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let script = UPDATE_RULES_TEMPLATE
+        .replace("@VM_NAME@", VM_NAME)
+        .replace("@DISKS@", &list)
+        .replace("@ISO_NAME@", ISO_NAME)
+        .replace("@ISO_URL@", ISO_URL)
+        .replace("@ISO_DIR@", &iso_dir_literal(iso_dir))
+        .replace(
+            "@GUEST_UPDATE_RULES@",
+            UPDATE_RULES_GUEST_TEMPLATE.trim_end(),
+        )
+        .replace("@DRIVER@", DRIVER_TEMPLATE.trim_end());
+
+    let path = out.join("update-rules-vm.sh");
     fs::write(&path, script)?;
     make_executable(&path)?;
     Ok(path)
@@ -1101,7 +1136,7 @@ fn nftables_setup(net: NetMode) -> String {
         _ => return String::new(),
     };
     format!(
-        "echo '### [target] firewall'\ncat > /etc/nftables.conf <<'NFT_EOF'\n{rules}\nNFT_EOF\nsystemctl enable nftables.service\n"
+        "echo '### [target] firewall'\ncat > /etc/nftables.conf <<'NFT_EOF'\n{rules}\nNFT_EOF\nchown 0:0 /etc/nftables.conf\nchmod 600 /etc/nftables.conf\nchattr +i /etc/nftables.conf\nsystemctl enable nftables.service\n"
     )
 }
 
@@ -1357,6 +1392,36 @@ mod tests {
         assert!(!run.contains("usb-host"));
         assert!(!dir.join(USB_HELPER).exists());
 
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn guest_account_has_no_sudo_and_firewall_is_immutable() {
+        let dir = out_dir("hardening");
+        generate(&options(NetMode::InternetOnly), &[], &dir).unwrap();
+        let install = fs::read_to_string(dir.join("install-vm.sh")).unwrap();
+        assert!(install.contains("useradd -m -s /bin/bash opencode"));
+        assert!(!install.contains("-G wheel"));
+        assert!(!install.contains("NOPASSWD"));
+        assert!(!install.contains("/etc/sudoers.d/10-"));
+        assert!(install.contains(
+            "chown 0:0 /etc/nftables.conf\nchmod 600 /etc/nftables.conf\nchattr +i /etc/nftables.conf"
+        ));
+
+        // Edit connectivity lifts the immutable flag and restores it
+        let iso = dir.join("isos");
+        let edit = generate_edit_net("vm.qcow2", NetMode::LanOnly, &iso, &dir).unwrap();
+        let text = fs::read_to_string(&edit).unwrap();
+        assert!(text.contains("chattr -i \"$MNT/etc/nftables.conf\""));
+        assert!(text.contains("chown 0:0 \"$MNT/etc/nftables.conf\""));
+        assert!(text.contains("chmod 600 \"$MNT/etc/nftables.conf\""));
+        assert!(text.contains("chattr +i \"$MNT/etc/nftables.conf\""));
+        let out = std::process::Command::new("bash")
+            .arg("-n")
+            .arg(&edit)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1927,6 +1992,49 @@ mod tests {
             second.file_name().unwrap(),
             "archlinux-x86_64.iso.old-2026.12.22-1"
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn update_rules_script_hardens_every_disk_offline() {
+        let dir = out_dir("update-rules");
+        let iso = dir.join("isos");
+        let first = dir.join("vms/demo one/demo one.qcow2");
+        let second = dir.join("vms/demo'two/demo'two.qcow2");
+        let path = generate_update_rules(&[first.clone(), second.clone()], &iso, &dir).unwrap();
+        let script = fs::read_to_string(&path).unwrap();
+        assert!(script.contains(&shell_quote(&first.display().to_string())));
+        assert!(script.contains(&shell_quote(&second.display().to_string())));
+        assert!(script.contains("-drive file=\"$DISK\",format=qcow2,if=virtio"));
+        assert!(script.contains("qemu-img info"));
+        assert!(!script.contains("@DISKS@"));
+        assert!(!script.contains("@GUEST_UPDATE_RULES@"));
+        assert!(!script.contains("@DRIVER@"));
+        // the guest script removes the old sudo drop-ins and wheel membership,
+        // then restores ownership, mode and immutability of the firewall
+        assert!(script.contains("/etc/sudoers.d/10-*"));
+        assert!(script.contains("wheel:"));
+        assert!(script.contains("chattr -i \"$MNT/etc/nftables.conf\""));
+        assert!(script.contains("chown 0:0 \"$MNT/etc/nftables.conf\""));
+        assert!(script.contains("chmod 600 \"$MNT/etc/nftables.conf\""));
+        assert!(script.contains("chattr +i \"$MNT/etc/nftables.conf\""));
+        assert!(script.contains("### UPDATE_RULES_OK"));
+        let out = std::process::Command::new("bash")
+            .arg("-n")
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "update-rules-vm.sh failed to parse:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // the appliance script is never mistaken for the VM launcher
+        fs::write(&path, "qemu-system-x86_64 -drive file=vm.qcow2\n").unwrap();
+        assert!(read_run_config(&dir).script.is_none());
+
+        let err = generate_update_rules(&[], &iso, &dir).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         fs::remove_dir_all(&dir).unwrap();
     }
 

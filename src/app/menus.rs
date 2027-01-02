@@ -62,7 +62,7 @@ impl App {
     pub(super) fn key_list(&mut self, key: KeyEvent) {
         let code = key.code;
         {
-            let total = self.vms.len() + 1;
+            let total = self.vms.len() + 2;
             match code {
                 KeyCode::Up | KeyCode::Char('k') => {
                     self.list_index = (self.list_index + total - 1) % total;
@@ -294,17 +294,29 @@ mod tests {
         press(app, KeyCode::Char('j'));
         assert_eq!(app.list_index, 1);
         press(app, KeyCode::Char('j'));
-        assert_eq!(app.list_index, 0, "wraps around the import entry");
+        assert_eq!(app.list_index, 2);
+        press(app, KeyCode::Char('j'));
+        assert_eq!(app.list_index, 0, "wraps around the update entry");
         press(app, KeyCode::Up);
-        assert_eq!(app.list_index, 1);
+        assert_eq!(app.list_index, 2);
         press(app, KeyCode::Char('g'));
         assert_eq!(app.list_index, 0);
         press(app, KeyCode::Char('G'));
-        assert_eq!(app.list_index, 1);
+        assert_eq!(app.list_index, 2);
 
         // Enter on the import entry starts in the VM folder
+        app.list_index = 1;
         press(app, KeyCode::Enter);
         assert_eq!(app.step, Step::ImportPath);
+
+        // Enter on the update row asks for confirmation
+        app.step = Step::List;
+        app.list_index = 2;
+        app.vms[0].path = disk.clone();
+        press(app, KeyCode::Enter);
+        assert_eq!(app.step, Step::UpdateRulesConfirm);
+        press(app, KeyCode::Esc);
+        assert_eq!(app.step, Step::List);
 
         // y / n / r answer the pending removal
         app.step = Step::List;

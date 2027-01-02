@@ -76,8 +76,10 @@ jobs:
       matrix:
         os:
           - ubuntu-latest
-          - macos-latest
-          - windows-latest
+          # macOS / Windows builds disabled for now - uncomment when runners
+          # are available.
+          # - macos-latest
+          # - windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

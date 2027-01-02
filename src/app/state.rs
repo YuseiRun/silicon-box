@@ -27,6 +27,9 @@ pub enum Step {
     VmMenu,
     DeleteVm,
     ConfirmDelete,
+    DuplicateConfirm,
+    DuplicateName,
+    UpdateRulesConfirm,
     ImportPath,
     RelinkPath,
     ExtractPath,
@@ -438,6 +441,14 @@ pub const EDIT_NET_STAGES: [&str; 4] = [
     "Finishing up",
 ];
 
+/// Update-rules stages, in order.
+pub const UPDATE_RULES_STAGES: [&str; 4] = [
+    "Preparing the Arch ISO",
+    "Booting the appliance",
+    "Updating VM rules",
+    "Finishing up",
+];
+
 /// Extract stages, in order.
 pub const EXTRACT_STAGES: [&str; 5] = [
     "Preparing the Arch ISO",
@@ -463,6 +474,7 @@ pub enum Job {
     Extract,
     Inject,
     UpdateIso,
+    UpdateRules,
 }
 
 impl Job {
@@ -475,6 +487,7 @@ impl Job {
             Job::Extract => "extract-vm.sh",
             Job::Inject => "inject-vm.sh",
             Job::UpdateIso => "update-iso.sh",
+            Job::UpdateRules => "update-rules-vm.sh",
         }
     }
 
@@ -486,6 +499,7 @@ impl Job {
             Job::EditSsh => &EDIT_SSH_STAGES,
             Job::Extract | Job::Inject => &EXTRACT_STAGES,
             Job::UpdateIso => &UPDATE_STAGES,
+            Job::UpdateRules => &UPDATE_RULES_STAGES,
         }
     }
 
@@ -498,6 +512,7 @@ impl Job {
             Job::Extract => "Files extracted!",
             Job::Inject => "Files injected!",
             Job::UpdateIso => "Arch ISO updated!",
+            Job::UpdateRules => "VM rules updated!",
         }
     }
 
@@ -511,6 +526,7 @@ impl Job {
             Job::Extract => "extracting files",
             Job::Inject => "injecting files",
             Job::UpdateIso => "updating the Arch ISO",
+            Job::UpdateRules => "updating VM rules",
         }
     }
 }
@@ -699,6 +715,17 @@ pub fn stage_for_line(job: Job, line: &str) -> Option<usize> {
                 return None;
             }
         }
+        Job::UpdateRules => {
+            if line.contains(">> downloading") || line.contains(">> extracting kernel") {
+                0
+            } else if line.contains(">> booting the appliance") {
+                1
+            } else if line.contains("### [guest] rules") {
+                2
+            } else {
+                return None;
+            }
+        }
     };
     Some(stage)
 }
@@ -803,11 +830,13 @@ mod tests {
             Job::Extract,
             Job::Inject,
             Job::UpdateIso,
+            Job::UpdateRules,
         ];
         for job in jobs {
             assert!(job.script().ends_with(".sh"));
             assert!(!job.stages().is_empty());
             assert!(!job.success_title().is_empty());
+            assert!(!job.operation().is_empty());
         }
         assert_eq!(Job::Install.stages(), &STAGES);
         assert_eq!(Job::Expand.stages(), &EXPAND_STAGES);
@@ -815,6 +844,8 @@ mod tests {
         assert_eq!(Job::Extract.stages(), &EXTRACT_STAGES);
         assert_eq!(Job::Inject.stages(), &EXTRACT_STAGES);
         assert_eq!(Job::UpdateIso.stages(), &UPDATE_STAGES);
+        assert_eq!(Job::UpdateRules.stages(), &UPDATE_RULES_STAGES);
+        assert_eq!(Job::UpdateRules.script(), "update-rules-vm.sh");
     }
 
     #[test]
@@ -848,6 +879,10 @@ mod tests {
             (Job::Inject, "### [guest] copy", 3),
             (Job::UpdateIso, ">> downloading the new ISO", 0),
             (Job::UpdateIso, ">> swapping in the new ISO", 1),
+            (Job::UpdateRules, ">> downloading the Arch ISO", 0),
+            (Job::UpdateRules, ">> extracting kernel and initrd", 0),
+            (Job::UpdateRules, ">> booting the appliance", 1),
+            (Job::UpdateRules, "### [guest] rules", 2),
         ];
         for (job, line, stage) in cases {
             assert_eq!(stage_for_line(job, line), Some(stage), "{job:?}: {line}");
@@ -859,6 +894,7 @@ mod tests {
             Job::Extract,
             Job::Inject,
             Job::UpdateIso,
+            Job::UpdateRules,
         ] {
             assert_eq!(stage_for_line(job, "random noise"), None, "{job:?}");
         }

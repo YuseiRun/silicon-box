@@ -104,7 +104,14 @@ No Python is required.
   (`~/.local/share/silicon-box/registry.db`, SQLite) with their name and
   location. Missing images are shown in red and can be removed from the
   list (this never deletes the image). At the bottom you can import an
-  existing `.qcow2`. Selecting a VM opens **Edit** / **Extract**.
+  existing `.qcow2`, or choose **Update VM rules** to harden the accounts
+  and firewall of existing VMs offline (it first warns: "This could cause
+  issues within already created VMs. Please confirm you want to continue.").
+  Selecting a VM opens its per-VM menu: **Boot**, **Edit**, **Extract**,
+  **Inject**, **Duplicate** and **Delete**. **Duplicate** checks the free
+  space first, suggests an editable name such as `<name> (1)`, rejects
+  invalid or taken names, and copies the disk and scripts into a new
+  folder while preserving the VM's network mode and USB settings.
 - **Settings** - toggle **Vim** or **Regular keyboard** mode (mouse works
   in both; vim mode shows the current mode - `NORMAL`, `INSERT`,
   `VISUAL`, `VISUAL LINE`, `VISUAL BLOCK` - in the footer), pick a theme,
@@ -192,6 +199,32 @@ to pre-fill from.
   in `~/.ssh/config`. Imported private keys are embedded in the generated
   script, so that script is written with mode 700.
 
+### Duplicate
+
+**Duplicate** copies a VM from its per-VM menu. It checks host free space
+with the same rules as the New VM wizard (refusing a copy larger than the
+free space and asking for confirmation above half), then prompts for an
+editable name defaulting to `<current name> (1)` (incrementing to the first
+free suffix). Names are rejected if empty, containing `/`, already used by
+another VM, or matching an existing folder. The disk is copied bit-for-bit
+(so the guest firewall rules stay intact), and the launch script,
+`vm.conf`, USB rules and USB helper are regenerated for the new name and
+disk using the source VM's network mode, memory and USB devices; custom
+launch scripts and other files are copied with references to the new disk
+and name.
+
+### Update VM rules
+
+The **Update VM rules** entry at the bottom of the **List** screen applies
+the latest account and firewall hardening to every existing VM without
+booting it: it uses the same Arch ISO appliance as the other offline
+operations. It shows the warning "This could cause issues within already
+created VMs. Please confirm you want to continue." and only starts after
+you confirm with `y`. Inside each VM it removes the old generated
+passwordless-sudo drop-in (`/etc/sudoers.d/10-*`), removes accounts from
+the `wheel` group, lifts the immutability on `/etc/nftables.conf`, sets it
+back to root-owned mode `600` and makes it immutable again.
+
 ### Extract
 
 Copies a file or folder out of the VM image: the disk is mounted
@@ -257,7 +290,15 @@ The guest gets an AI coding agent, `base-devel`, the language packages of the ch
 profile (the Rust profiles add `rustup` and set up its stable toolchain),
 USB tooling (`usbutils`, `libusb`) when USB devices are selected, and
 wireless tooling (`iwd`, `linux-firmware`, `wireless-regdb`) when network
-access is enabled. Firewall rules follow the network mode:
+access is enabled.
+
+The VM account has **no sudo privileges**: it is not added to the `wheel`
+group, no passwordless-sudo file is written, and only `root` can
+administer the VM. `/etc/nftables.conf` is root-owned with mode `600` and
+marked immutable with `chattr +i`; **Edit connectivity** lifts the
+immutability before rewriting the firewall rules offline and restores the
+ownership, mode and immutable flag afterwards. Firewall rules follow the
+network mode:
 
 | mode           | egress policy                     |
 |----------------|-----------------------------------|
@@ -286,15 +327,16 @@ checks; GitLab: "Pipelines must succeed" merge check).
 A merge to `main` reads the version from `Cargo.toml`, creates the
 `v<version>` tag and release (skipped if the tag already exists) and attaches:
 
-- the standard binaries from `build-scripts/build-linux.sh`,
-  `build-scripts/build-macos.sh` and `build-scripts/build-windows.ps1`
+- the standard Linux binary from `build-scripts/build-linux.sh`
 - the bundled Linux tarball from `build-scripts/build-linux-full.sh` (QEMU included)
 
-The macOS and Windows bundled builds are commented out in the workflows until
-the runners have QEMU. Bump the version in `Cargo.toml` to cut the next
-release. The GitHub workflow builds the standard release on all three
-operating systems; the GitLab and Forgejo configs build Linux by default and
-keep macOS/Windows jobs commented out until runners for them are registered.
+The macOS and Windows standard and bundled builds are commented out in the
+GitHub workflows (CI and release) until runners for them are available;
+the GitLab and Forgejo configs also keep macOS/Windows jobs commented out.
+Bump the version in `Cargo.toml` to cut the next release. The GitHub
+workflow builds the standard release on Linux; the build scripts for macOS
+and Windows remain in `build-scripts/` and can be re-enabled by uncommenting
+the matrix entries.
 
 ## Support
 

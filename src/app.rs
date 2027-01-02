@@ -19,6 +19,7 @@ use crate::{
 };
 
 mod account;
+mod duplicate;
 mod edit;
 mod install;
 mod iso;
@@ -52,6 +53,10 @@ pub struct App {
     pub delete_index: usize,
     /// true = delete the files too, false = only the registry entry
     pub delete_files: bool,
+    /// name entered on the Duplicate VM screen
+    pub duplicate_name_input: String,
+    /// disk size (GiB) of the VM being duplicated
+    pub duplicate_gib: Option<u64>,
     pub vms: Vec<registry::VmRecord>,
     pub registry: Option<registry::Registry>,
     pub import_input: String,
@@ -294,6 +299,8 @@ impl App {
             selected_vm: None,
             delete_index: 0,
             delete_files: false,
+            duplicate_name_input: String::new(),
+            duplicate_gib: None,
             vms,
             registry,
             import_input: String::new(),
@@ -487,6 +494,9 @@ impl App {
             Step::VmMenu => self.key_vm_menu(key),
             Step::DeleteVm => self.key_delete_vm(key),
             Step::ConfirmDelete => self.key_confirm_delete(key),
+            Step::DuplicateConfirm => self.key_duplicate_confirm(key),
+            Step::DuplicateName => self.key_duplicate_name(key),
+            Step::UpdateRulesConfirm => self.key_update_rules_confirm(key),
             Step::RelinkPath => self.key_relink_path(key),
             Step::ImportPath => self.key_import_path(key),
             Step::ExtractPath => self.key_extract_path(key),

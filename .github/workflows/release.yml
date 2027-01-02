@@ -85,15 +85,17 @@ jobs:
           - os: ubuntu-latest
             build: ./build-scripts/build-linux.sh
             files: dist/silicon-box-linux-*
-          - os: macos-latest
-            build: ./build-scripts/build-macos.sh
-            files: dist/silicon-box-macos-*
-          - os: macos-15-intel
-            build: ./build-scripts/build-macos.sh
-            files: dist/silicon-box-macos-*
-          - os: windows-latest
-            build: powershell -NoProfile -ExecutionPolicy Bypass -File ./build-scripts/build-windows.ps1
-            files: dist/silicon-box-windows-*
+          # macOS / Windows builds disabled for now - uncomment when runners
+          # are available.
+          # - os: macos-latest
+          #   build: ./build-scripts/build-macos.sh
+          #   files: dist/silicon-box-macos-*
+          # - os: macos-15-intel
+          #   build: ./build-scripts/build-macos.sh
+          #   files: dist/silicon-box-macos-*
+          # - os: windows-latest
+          #   build: powershell -NoProfile -ExecutionPolicy Bypass -File ./build-scripts/build-windows.ps1
+          #   files: dist/silicon-box-windows-*
     steps:
       - uses: actions/checkout@v4
         with:
